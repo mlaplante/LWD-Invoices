@@ -24,10 +24,28 @@
  * style-src keeps 'unsafe-inline' in both: Radix positions popovers with
  * inline `style` attributes, which nonces can't cover. Adding a nonce to
  * style-src would also make browsers ignore 'unsafe-inline' there.
+ *
+ * Cloudflare Rocket Loader must stay OFF for every hostname that serves this
+ * app before CSP_MODE=enforce. Rocket Loader rewrites each <script> to
+ * type="text/rocketscript" and later re-creates it from
+ * /cdn-cgi/scripts/.../rocket-loader.min.js without the nonce, so the nonce
+ * policy reports (report-only) or blocks (enforce) every inline script Next
+ * emits — under enforce the app would not hydrate. No nonce or hash change on
+ * our side can cover it; turn it off in Cloudflare (Speed > Optimization, or
+ * a Configuration Rule scoped to the app's hostname).
+ *
+ * The Netlify collaboration drawer frames https://app.netlify.com on deploy
+ * previews and branch deploys only, so frame-src allows it in those Netlify
+ * contexts (CONTEXT) and never in production.
  */
 
 const SCRIPT_HOSTS =
   "https://js.stripe.com https://www.paypal.com https://www.paypalobjects.com";
+
+const FRAME_SRC = "frame-src https://js.stripe.com https://hooks.stripe.com https://www.paypal.com";
+
+/** Netlify deploy contexts that inject the collaboration drawer (an app.netlify.com iframe). */
+const DRAWER_CONTEXTS = new Set(["deploy-preview", "branch-deploy"]);
 
 const SHARED_DIRECTIVES = [
   "default-src 'self'",
@@ -39,7 +57,7 @@ const SHARED_DIRECTIVES = [
   "img-src 'self' data: blob: https:",
   "font-src 'self' data:",
   "connect-src 'self' https://*.supabase.co https://api.stripe.com https://api.paypal.com https://api-m.paypal.com https://api.resend.com",
-  "frame-src https://js.stripe.com https://hooks.stripe.com https://www.paypal.com",
+  FRAME_SRC,
   "worker-src 'self' blob:",
   "upgrade-insecure-requests",
 ];
@@ -92,7 +110,10 @@ export function buildNonceCsp(opts: {
   nonce: string;
   isDev?: boolean;
   reportUri?: string | null;
+  /** Netlify deploy context; defaults to process.env.CONTEXT. */
+  netlifyContext?: string;
 }): string {
+  const netlifyContext = opts.netlifyContext ?? process.env.CONTEXT;
   // React needs 'unsafe-eval' in development only (server error stacks);
   // neither React nor Next uses eval in production.
   const scriptSrc = `script-src 'self' 'nonce-${opts.nonce}'${opts.isDev ? " 'unsafe-eval'" : ""} ${SCRIPT_HOSTS}`;
@@ -101,6 +122,10 @@ export function buildNonceCsp(opts: {
     scriptSrc,
     ...SHARED_DIRECTIVES.slice(5),
   ];
+  if (netlifyContext && DRAWER_CONTEXTS.has(netlifyContext)) {
+    const i = directives.indexOf(FRAME_SRC);
+    directives[i] = `${FRAME_SRC} https://app.netlify.com`;
+  }
   if (opts.reportUri) directives.push(`report-uri ${opts.reportUri}`);
   return directives.join("; ");
 }

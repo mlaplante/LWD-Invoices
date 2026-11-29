@@ -33,6 +33,22 @@ describe("buildNonceCsp", () => {
     expect(policy).not.toMatch(/style-src[^;]*nonce-/);
   });
 
+  it("frames the Netlify drawer only on deploy previews and branch deploys", () => {
+    const frameSrc = (policy: string) =>
+      policy.split("; ").find((d) => d.startsWith("frame-src ")) ?? "";
+    for (const ctx of ["deploy-preview", "branch-deploy"]) {
+      expect(frameSrc(buildNonceCsp({ nonce: "n", netlifyContext: ctx }))).toContain(
+        "https://app.netlify.com",
+      );
+    }
+    for (const ctx of ["production", "dev", ""]) {
+      expect(frameSrc(buildNonceCsp({ nonce: "n", netlifyContext: ctx }))).not.toContain(
+        "app.netlify.com",
+      );
+    }
+    expect(LEGACY_CSP).not.toContain("app.netlify.com");
+  });
+
   it("appends a report-uri when given one", () => {
     expect(buildNonceCsp({ nonce: "n", reportUri: "https://r.test/x" })).toMatch(
       /; report-uri https:\/\/r\.test\/x$/,
