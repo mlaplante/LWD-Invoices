@@ -17,7 +17,7 @@
   ignore = "git diff --quiet $CACHED_COMMIT_REF $COMMIT_REF -- . ':(exclude).github' ':(exclude).claude' ':(exclude)docs' ':(exclude)tasks' ':(exclude)githooks' ':(exclude)*.md'"
 
 [build.environment]
-  # Exact pin: 26.13.1 is the Nov 2026 Node 26 LTS security release. Bump with
+  # Exact pin: 26.15.1 is the Dec 2026 Node 26 security release (JSON.parse fix). Bump with
   # each Node security release. This sets the BUILD Node only. Netlify runs
   # functions on the build's major only if it treats that major as a valid
   # Lambda runtime; otherwise it silently falls back to Node 24. That is what
@@ -27,7 +27,7 @@
   # unchanged keeps the runtime it was first deployed with, so after any
   # runtime change, touch each function's code to force a redeploy.
   # db-heartbeat logs process.version so its logs show the real runtime.
-  NODE_VERSION = "26.13.1"
+  NODE_VERSION = "26.15.1"
   NEXT_TELEMETRY_DISABLED = "1"
   # NOTE: .next/cache persistence needs no env flag — @netlify/plugin-nextjs
   # restores/saves it automatically every build (onPreBuild/onBuild). Check the
