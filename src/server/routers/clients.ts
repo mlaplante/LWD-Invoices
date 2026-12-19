@@ -1,9 +1,13 @@
 import { z } from "zod";
+import { TRPCError } from "@trpc/server";
 import { cookies } from "next/headers";
 import { Prisma } from "@/generated/prisma";
 import bcrypt from "bcryptjs";
 import { router, protectedProcedure, requireRole } from "../trpc";
 import { logAudit } from "../services/audit";
+import { emitWebhookEvent } from "../services/outbound-webhooks";
+import { mergeClients, savedMethodsCanMove } from "../services/client-merge";
+import { WEBHOOK_CLIENT_SELECT, serializeClientForWebhook } from "../services/webhook-payloads";
 import { getForOrg } from "../lib/get-for-org";
 import { idInput, paginationInput } from "../lib/schemas";
 import { generatePortalToken } from "@/lib/portal-session";
@@ -247,6 +251,12 @@ export const clientsRouter = router({
         userId: ctx.userId,
         organizationId: ctx.orgId,
       });
+      await emitWebhookEvent(ctx.db, {
+        organizationId: ctx.orgId,
+        event: "client.created",
+        objectId: result.id,
+        userId: ctx.userId,
+      });
       return result;
     }),
 
@@ -279,6 +289,12 @@ export const clientsRouter = router({
         userId: ctx.userId,
         organizationId: ctx.orgId,
       });
+      await emitWebhookEvent(ctx.db, {
+        organizationId: ctx.orgId,
+        event: "client.updated",
+        objectId: result.id,
+        userId: ctx.userId,
+      });
       return result;
     }),
 
@@ -297,12 +313,23 @@ export const clientsRouter = router({
         userId: ctx.userId,
         organizationId: ctx.orgId,
       });
+      await emitWebhookEvent(ctx.db, {
+        organizationId: ctx.orgId,
+        event: "client.updated",
+        objectId: result.id,
+        userId: ctx.userId,
+      });
       return result;
     }),
 
   delete: requireRole("OWNER", "ADMIN")
     .input(idInput)
     .mutation(async ({ ctx, input }) => {
+      // Snapshot before deleting: the delete webhook can't load the row later.
+      const snapshot = await ctx.db.client.findFirst({
+        where: { id: input.id, organizationId: ctx.orgId },
+        select: WEBHOOK_CLIENT_SELECT,
+      });
       const result = await ctx.db.client.delete({
         where: { id: input.id, organizationId: ctx.orgId },
       });
@@ -313,6 +340,13 @@ export const clientsRouter = router({
         entityLabel: result.name,
         userId: ctx.userId,
         organizationId: ctx.orgId,
+      });
+      await emitWebhookEvent(ctx.db, {
+        organizationId: ctx.orgId,
+        event: "client.deleted",
+        objectId: result.id,
+        userId: ctx.userId,
+        data: snapshot ? serializeClientForWebhook(snapshot) : null,
       });
       return result;
     }),
@@ -579,5 +613,108 @@ export const clientsRouter = router({
       }).catch(() => {});
 
       return { url: `/portal/dashboard/${client.portalToken}` };
+    }),
+
+  /**
+   * What merging `mergeId` into `keepId` would move, for the confirm step.
+   * Read-only.
+   */
+  mergePreview: requireRole("OWNER", "ADMIN")
+    .input(z.object({ keepId: z.string(), mergeId: z.string() }))
+    .query(async ({ ctx, input }) => {
+      if (input.keepId === input.mergeId) {
+        throw new TRPCError({ code: "BAD_REQUEST", message: "Pick two different clients." });
+      }
+      const select = {
+        id: true,
+        name: true,
+        stripeCustomerId: true,
+        autoChargeEnabled: true,
+        portalPassphraseHash: true,
+      } as const;
+      const [keep, merge] = await Promise.all([
+        getForOrg(ctx.db.client, input.keepId, ctx.orgId, { select, entityName: "Client" }),
+        getForOrg(ctx.db.client, input.mergeId, ctx.orgId, { select, entityName: "Client" }),
+      ]);
+      const scope = { clientId: merge.id, organizationId: ctx.orgId };
+      const [invoices, projects, savedPaymentMethods, retainer] = await Promise.all([
+        ctx.db.invoice.count({ where: scope }),
+        ctx.db.project.count({ where: scope }),
+        ctx.db.savedPaymentMethod.count({ where: scope }),
+        ctx.db.retainer.findFirst({ where: scope, select: { id: true } }),
+      ]);
+      const canMoveCards = savedMethodsCanMove(keep, merge);
+      return {
+        keep: { id: keep.id, name: keep.name },
+        merge: { id: merge.id, name: merge.name },
+        invoices,
+        projects,
+        hasRetainer: retainer !== null,
+        savedPaymentMethods,
+        savedPaymentMethodsWillBeRemoved: canMoveCards ? 0 : savedPaymentMethods,
+        // Only booleans leave the server: never the hashes themselves.
+        autoChargeWillTurnOff: keep.autoChargeEnabled !== merge.autoChargeEnabled,
+        passphraseWillCarryOver: !keep.portalPassphraseHash && !!merge.portalPassphraseHash,
+        keepHasPassphrase: !!keep.portalPassphraseHash,
+      };
+    }),
+
+  /**
+   * Merge a duplicate client into the one you keep: every record moves,
+   * then the duplicate is deleted. See services/client-merge.ts.
+   */
+  merge: requireRole("OWNER", "ADMIN")
+    .input(z.object({ keepId: z.string(), mergeId: z.string() }))
+    .mutation(async ({ ctx, input }) => {
+      // Snapshot for the client.deleted webhook before the row goes.
+      const mergedSnapshot = await ctx.db.client.findFirst({
+        where: { id: input.mergeId, organizationId: ctx.orgId },
+        select: WEBHOOK_CLIENT_SELECT,
+      });
+      const result = await ctx.db.$transaction(
+        (tx) =>
+          mergeClients(tx, {
+            organizationId: ctx.orgId,
+            keepClientId: input.keepId,
+            mergeClientId: input.mergeId,
+          }),
+        { timeout: 30_000 },
+      );
+
+      await logAudit({
+        action: "UPDATED",
+        entityType: "Client",
+        entityId: result.keptClientId,
+        entityLabel: `Merged ${result.mergedClientName} into this client`,
+        diff: { mergedClientId: result.mergedClientId, moved: result.moved },
+        userId: ctx.userId,
+        organizationId: ctx.orgId,
+      }).catch(() => {});
+      await logAudit({
+        action: "DELETED",
+        entityType: "Client",
+        entityId: result.mergedClientId,
+        entityLabel: `${result.mergedClientName} (merged)`,
+        diff: { mergedInto: result.keptClientId },
+        userId: ctx.userId,
+        organizationId: ctx.orgId,
+      }).catch(() => {});
+
+      await emitWebhookEvent(ctx.db, {
+        organizationId: ctx.orgId,
+        event: "client.updated",
+        objectId: result.keptClientId,
+        userId: ctx.userId,
+      });
+      await emitWebhookEvent(ctx.db, {
+        organizationId: ctx.orgId,
+        event: "client.deleted",
+        objectId: result.mergedClientId,
+        userId: ctx.userId,
+        data: mergedSnapshot
+          ? { ...serializeClientForWebhook(mergedSnapshot), mergedIntoClientId: result.keptClientId }
+          : { mergedIntoClientId: result.keptClientId },
+      });
+      return result;
     }),
 });

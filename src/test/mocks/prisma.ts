@@ -396,6 +396,22 @@ export function createMockPrismaClient() {
   // Mock $queryRaw for raw SQL queries
   mockClient.$queryRaw = vi.fn().mockResolvedValue([]);
 
+  mockClient.outboundWebhook = {
+    count: vi.fn().mockResolvedValue(0),
+    findMany: vi.fn().mockResolvedValue([]),
+    findFirst: vi.fn(),
+    create: vi.fn(),
+    update: vi.fn(),
+    delete: vi.fn(),
+  };
+  mockClient.outboundWebhookDelivery = {
+    create: vi.fn(),
+    findFirst: vi.fn(),
+    findUnique: vi.fn(),
+    findMany: vi.fn().mockResolvedValue([]),
+    update: vi.fn(),
+  };
+
   // Mock $transaction to handle both callback and array patterns
   mockClient.$transaction = vi.fn(async (input) => {
     if (typeof input === "function") {
