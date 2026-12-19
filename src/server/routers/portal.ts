@@ -13,7 +13,8 @@ import {
   dashboardSessionCookieName,
   getDashboardSession,
 } from "../services/portal-dashboard";
-import { cookies } from "next/headers";
+import { cookies, headers } from "next/headers";
+import { getClientIp } from "@/lib/client-ip";
 import {
   hashDocument,
   hashSignature,
@@ -159,6 +160,19 @@ async function requireDashboardSession(
     throw new TRPCError({ code: "UNAUTHORIZED" });
   }
   return client;
+}
+
+/**
+ * Caller IP for the signature audit trail. headers() only resolves inside a
+ * request scope; anywhere else (server-side callers, unit tests) fall back to
+ * the same "unknown" getClientIp uses when no address header is present.
+ */
+async function requestIp(): Promise<string> {
+  try {
+    return getClientIp(await headers());
+  } catch {
+    return "unknown";
+  }
 }
 
 /**
@@ -716,6 +730,7 @@ export const portalRouter = router({
       const encryptedSignature = encryptSignature(input.signatureData);
 
       const now = new Date();
+      const signedByIp = await requestIp();
 
       // Update invoice with signature fields and ACCEPTED status
       const updated = await ctx.db.invoice.update({
@@ -724,7 +739,7 @@ export const portalRouter = router({
           signedAt: now,
           signedByName: input.signedByName,
           signedByEmail: input.signedByEmail,
-          signedByIp: "0.0.0.0", // IP should be set from request headers in production
+          signedByIp,
           signatureData: encryptedSignature,
           status: InvoiceStatus.ACCEPTED,
         },
@@ -737,7 +752,7 @@ export const portalRouter = router({
           organizationId: invoice.organizationId,
           signedByName: input.signedByName,
           signedByEmail: input.signedByEmail,
-          signedByIp: "0.0.0.0",
+          signedByIp,
           documentHash,
           signatureHash,
         },

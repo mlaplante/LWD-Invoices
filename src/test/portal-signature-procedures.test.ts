@@ -39,6 +39,13 @@ vi.mock("@/server/services/notifications", () => ({
   notifyOrgAdmins: vi.fn(),
 }));
 
+// Request headers for the signer-IP audit field. No test here sets a portal
+// passphrase, so cookies() is never read.
+vi.mock("next/headers", () => ({
+  cookies: vi.fn(async () => ({ get: () => undefined })),
+  headers: vi.fn(async () => new Headers({ "x-nf-client-connection-ip": "203.0.113.9" })),
+}));
+
 describe("Portal Signature Procedures", () => {
   let ctx: any;
   let caller: any;
@@ -104,6 +111,7 @@ describe("Portal Signature Procedures", () => {
             signedByEmail: "john@example.com",
             signatureData: "encrypted-signature-data",
             status: InvoiceStatus.ACCEPTED,
+            signedByIp: "203.0.113.9",
           }),
         })
       );
@@ -115,6 +123,7 @@ describe("Portal Signature Procedures", () => {
           organizationId: "org-1",
           signedByName: "John Doe",
           signedByEmail: "john@example.com",
+          signedByIp: "203.0.113.9",
           documentHash: expect.stringMatching(/^[0-9a-f]{64}$/),
           signatureHash: expect.stringMatching(/^[0-9a-f]{64}$/),
         }),
