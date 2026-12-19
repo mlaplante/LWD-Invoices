@@ -14,13 +14,27 @@ import { DashboardProjects } from "@/components/portal/DashboardProjects";
 import { HoursSection } from "@/components/portal/HoursSection";
 import { SavedCards } from "@/components/portal/SavedCards";
 import { formatCurrency } from "@/lib/format";
+import { PayInvoicesPanel, type PayableInvoiceRow } from "@/components/portal/PayInvoicesPanel";
+import { GatewayType } from "@/generated/prisma";
+import { decryptJson } from "@/server/services/encryption";
+import type { StripeConfig } from "@/server/services/gateway-config";
+import { multiInvoiceShareSelect, toShareInput } from "@/server/services/multi-invoice-payment";
+import {
+  MULTI_PAYABLE_STATUSES,
+  MULTI_PAYABLE_TYPES,
+  fromCents,
+  planShares,
+} from "@/server/services/multi-invoice-payment-math";
 
 export default async function PortalDashboardPage({
   params,
+  searchParams,
 }: {
   params: Promise<{ clientToken: string }>;
+  searchParams?: Promise<{ payment?: string }>;
 }) {
   const { clientToken } = await params;
+  const paymentResult = (await searchParams)?.payment;
 
   // Verify session (same pattern as layout)
   const cookieStore = await cookies();
@@ -155,6 +169,8 @@ export default async function PortalDashboardPage({
     )
     .slice(0, 10);
 
+  const multiPay = await loadMultiPay(client.id, client.organizationId);
+
   const projectRows = projects.map((p) => ({
     id: p.id,
     name: p.name,
@@ -186,6 +202,13 @@ export default async function PortalDashboardPage({
         </Button>
       </div>
 
+      {paymentResult === "success" && (
+        <div className="rounded-[10px] border border-border bg-card px-4 py-3 text-sm text-foreground">
+          Thank you, your payment went through. It can take a minute for the invoices below to
+          show as paid.
+        </div>
+      )}
+
       {/* Summary cards */}
       <DashboardSummaryCards
         outstanding={formatCurrency(outstandingTotal, sym, pos)}
@@ -193,6 +216,15 @@ export default async function PortalDashboardPage({
         totalInvoices={invoices.length}
         currencySymbol={sym}
       />
+
+      {multiPay && (
+        <PayInvoicesPanel
+          clientToken={clientToken}
+          invoices={multiPay.invoices}
+          cardSurcharge={multiPay.cardSurcharge}
+          bankDebitByCurrency={multiPay.bankDebitByCurrency}
+        />
+      )}
 
       {/* Invoice table */}
       <DashboardInvoiceTable invoices={invoiceRows} />
@@ -210,4 +242,60 @@ export default async function PortalDashboardPage({
       <SavedCards clientToken={clientToken} />
     </div>
   );
+}
+
+/**
+ * Invoices the client can pay together, with what each would charge now.
+ * Null when Stripe isn't set up. Amounts are a preview: the checkout
+ * recomputes them server-side.
+ */
+async function loadMultiPay(clientId: string, organizationId: string) {
+  const gateway = await db.gatewaySetting.findFirst({
+    where: { organizationId, gatewayType: GatewayType.STRIPE, isEnabled: true },
+    select: { surcharge: true, bankDebitSurcharge: true, configJson: true },
+  });
+  if (!gateway) return null;
+
+  const rows = await db.invoice.findMany({
+    where: {
+      clientId,
+      organizationId,
+      isArchived: false,
+      status: { in: [...MULTI_PAYABLE_STATUSES] },
+      type: { in: [...MULTI_PAYABLE_TYPES] },
+    },
+    select: { ...multiInvoiceShareSelect, dueDate: true },
+    orderBy: [{ dueDate: "asc" }, { date: "asc" }],
+  });
+
+  const now = new Date();
+  const invoices: PayableInvoiceRow[] = [];
+  for (const row of rows) {
+    try {
+      const { shares } = planShares([toShareInput(row)], now);
+      invoices.push({
+        id: row.id,
+        number: row.number,
+        dueDate: row.dueDate?.toISOString() ?? null,
+        currencyCode: row.currency.code.toUpperCase(),
+        symbol: row.currency.symbol,
+        symbolPosition: row.currency.symbolPosition,
+        amountDue: fromCents(shares[0].amountCents).toFixed(2),
+        earlyPayDiscount: fromCents(shares[0].earlyPayDiscountCents).toFixed(2),
+      });
+    } catch {
+      // Not payable right now (nothing due, bank payment clearing, ...).
+    }
+  }
+
+  const bankDebitByCurrency: Record<string, number> = {};
+  try {
+    const config = decryptJson<StripeConfig>(gateway.configJson);
+    if (config.achDebitEnabled) bankDebitByCurrency.USD = Number(gateway.bankDebitSurcharge);
+    if (config.sepaDebitEnabled) bankDebitByCurrency.EUR = Number(gateway.bankDebitSurcharge);
+  } catch {
+    // Config unreadable: offer card only.
+  }
+
+  return { invoices, cardSurcharge: Number(gateway.surcharge), bankDebitByCurrency };
 }
