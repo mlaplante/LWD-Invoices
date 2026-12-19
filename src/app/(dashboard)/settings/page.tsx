@@ -6,7 +6,7 @@ import { BrandingForm } from "@/components/settings/BrandingForm";
 import { PortalBrandingForm } from "@/components/settings/PortalBrandingForm";
 import { CurrencyManager } from "@/components/settings/CurrencyManager";
 import { TaxManager } from "@/components/settings/TaxManager";
-import { CreditCard, FileText, FolderKanban, ScrollText, Wallet, Mail, ShieldAlert, Palette, ChevronRight, CalendarClock, Bell, Shield, User, HeartHandshake, Newspaper, Workflow, Landmark } from "lucide-react";
+import { CreditCard, FileText, FolderKanban, ScrollText, Wallet, Mail, ShieldAlert, Palette, ChevronRight, CalendarClock, Bell, Shield, User, HeartHandshake, Newspaper, Workflow, Landmark, Webhook } from "lucide-react";
 
 // ── Sub-page nav cards ─────────────────────────────────────────────────────────
 
@@ -122,6 +122,13 @@ const subPages = [
     description: "Quarterly self-employment set-aside percentage and due-date reminders.",
     icon: <Landmark className="w-4 h-4" />,
     color: "bg-warning/12 text-warning-foreground",
+  },
+  {
+    href: "/settings/webhooks",
+    label: "Webhooks",
+    description: "Send signed events to Zapier, Make, n8n or your own app.",
+    icon: <Webhook className="w-4 h-4" />,
+    color: "bg-accent text-accent-foreground",
   },
 ];
 

@@ -426,6 +426,7 @@ model Organization {
   dashboardPreferences UserDashboardPreference[]
   clientEmailPreferences ClientEmailPreference[]
   forecastSnapshots ForecastSnapshot[]
+  outboundWebhooks  OutboundWebhook[]
 }
 
 // Weekly capture of the cash-flow forecast so it can be graded against what
@@ -2434,6 +2435,71 @@ model WebhookDelivery {
 
   @@unique([provider, externalId])
   @@index([processedAt])
+}
+
+// ─── Outbound webhooks ──────────────────────────────────────────────────────
+// Org-configured HTTPS endpoints that receive signed JSON POSTs when records
+// change (invoice sent/paid, client created, ...), for Zapier, Make, n8n or
+// custom code. Distinct from WebhookDelivery above, which dedupes INBOUND
+// provider webhooks (Stripe/Resend).
+//
+// The signing secret is stored encrypted (encryptString, the gateway keyring)
+// and shown to the admin once, when created or rolled. A webhook acts for the
+// OWNER/ADMIN who last saved it: if that person is no longer an active
+// OWNER/ADMIN of the org, fan-out skips the webhook.
+enum OutboundWebhookDeliveryStatus {
+  PENDING
+  SUCCEEDED
+  FAILED
+}
+
+model OutboundWebhook {
+  id              String   @id @default(cuid())
+  url             String
+  description     String?
+  // Event names from src/lib/webhook-events.ts, e.g. "invoice.paid".
+  events          String[] @default([])
+  secretEncrypted String
+  isActive        Boolean  @default(true)
+  // Supabase user id (ctx.userId) of the admin who last saved the webhook.
+  actingUserId    String
+
+  organizationId String
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  deliveries OutboundWebhookDelivery[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([organizationId, isActive])
+}
+
+model OutboundWebhookDelivery {
+  id             String @id @default(cuid())
+  webhookId      String
+  webhook        OutboundWebhook @relation(fields: [webhookId], references: [id], onDelete: Cascade)
+  organizationId String
+
+  // Same for every delivery of one event, including redeliveries, so the
+  // receiver can dedupe.
+  eventId   String
+  eventName String
+  payload   Json
+
+  status         OutboundWebhookDeliveryStatus @default(PENDING)
+  attempts       Int       @default(0)
+  responseStatus Int?
+  // First 1,000 characters of the receiver's answer, for the delivery log.
+  responseBody   String?
+  error          String?
+  lastAttemptAt  DateTime?
+  deliveredAt    DateTime?
+
+  createdAt DateTime @default(now())
+
+  @@index([webhookId, createdAt(sort: Desc)])
+  @@index([organizationId, createdAt])
 }
 
 // ─── Multi-invoice portal payments ──────────────────────────────────────────

@@ -718,8 +718,10 @@ export async function POST(req: NextRequest) {
       });
     }
 
-    // Save Stripe Customer ID on the client for future auto-charges
-    const clientId = session.metadata?.clientId;
+    // Save Stripe Customer ID on the client for future auto-charges.
+    // The invoice's current client is authoritative: a checkout started before
+    // two clients were merged carries the deleted duplicate's id in metadata.
+    const clientId = invoice.clientId || session.metadata?.clientId;
     const customerId = session.customer as string | null;
     if (clientId && customerId) {
       await db.client.update({

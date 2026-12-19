@@ -9,6 +9,7 @@ import { resolvePartialPaymentAmount } from "../services/partial-payments";
 import { idInput, paginationInput } from "../lib/schemas";
 import { generateInvoiceNumber } from "../services/invoice-numbering";
 import { logAudit, logAuditMany } from "../services/audit";
+import { emitWebhookEvent } from "../services/outbound-webhooks";
 import { notifyOrgAdminsMany } from "../services/notifications";
 import { getAppUrl } from "@/lib/app-url";
 import { sendPaymentReceiptEmail } from "../services/payment-receipt-email";
@@ -606,6 +607,13 @@ export const invoicesRouter = router({
         organizationId: org.id,
         userId: ctx.userId,
       }).catch(() => {}); // non-critical, don't fail the mutation
+
+      await emitWebhookEvent(ctx.db, {
+        organizationId: org.id,
+        event: "invoice.created",
+        objectId: invoice.id,
+        userId: ctx.userId,
+      });
 
       return invoice;
     }),

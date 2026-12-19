@@ -69,6 +69,7 @@ Full documentation is available at **[mintlify.com/mlaplante/LWD-Invoices](https
 
 ### Business Operations
 - **Clients** — Full client management with contact details, tags, payment history tracking, and CSV import/export
+- **Merge Duplicate Clients** — Owners/admins fold a duplicate client into the one they keep: invoices, projects, retainers, tickets and saved payment methods move in one transaction, credit balances add up, contact details fill gaps, email opt-outs and bounce suppression carry over, a passphrase on either record keeps protecting the portal, auto-charge stays on only if both records had it, then the duplicate is deleted
 - **Client Email Preferences** — Per-client opt-outs for non-transactional email (payment reminders, proposal follow-ups, automation emails) with a token-based unsubscribe page linked from every eligible email; transactional mail (invoice sends, receipts) is always delivered
 - **Reliable Payer Badge** — Visual indicator for clients with consistently on-time payments
 - **Expenses** — Categorized expense tracking with suppliers and file attachments
@@ -107,6 +108,7 @@ Full documentation is available at **[mintlify.com/mlaplante/LWD-Invoices](https
 - **Global Search** — Command palette with Cmd+K (or Ctrl+K) for quick navigation across invoices, clients, projects, expenses, and tickets
 - **Audit Log** — Organization-scoped activity log for all mutations
 - **REST API v1** — Bearer-token authenticated API for external integrations (clients, invoices, projects)
+- **Outbound Webhooks** — Signed (HMAC-SHA256 with timestamp) JSON events to Zapier, Make, n8n or your own app when invoices are created, sent, viewed or paid and when clients change; SSRF-guarded URLs, automatic retries, a delivery log with redeliver, and test events. See [docs/webhooks.md](docs/webhooks.md)
 - **File Attachments** — File uploads via Supabase Storage for invoices, expenses, and proposals
 - **Notifications** — In-app and email notifications for invoice sends, payments, and overdue reminders
 - **Onboarding** — Guided setup flow for new organizations
