@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
-import { getAuthenticatedOrg, isAuthError } from "@/lib/api-auth";
+import { getAuthenticatedOrg, isAuthError, requireOrgRole } from "@/lib/api-auth";
 import { db } from "@/server/db";
 import { uploadFile } from "@/server/services/storage";
 import { AttachmentContext } from "@/generated/prisma";
@@ -38,6 +38,12 @@ export async function POST(req: NextRequest) {
   if (isAuthError(auth)) return auth;
   const { orgId, user } = auth;
   const userId = user.id;
+
+  // VIEWER is read-only (see docs/reviews/2026-07-06-owasp-security-review.md);
+  // getAuthenticatedOrg only proves membership. Same roles that may delete
+  // attachments (src/app/api/attachments/[id]/route.ts).
+  const forbidden = await requireOrgRole(auth, "OWNER", "ADMIN", "ACCOUNTANT");
+  if (forbidden) return forbidden;
 
   const formData = await req.formData();
   const file = formData.get("file") as File | null;
