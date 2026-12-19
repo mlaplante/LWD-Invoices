@@ -13,6 +13,11 @@ import {
   computeEarlyPayRedemption,
   earlyPayDiscountLabel,
 } from "@/server/services/early-payment-discount";
+import {
+  applyMultiInvoiceCheckoutEvent,
+  multiInvoicePaymentInvoices,
+} from "@/server/services/multi-invoice-payment-settlement";
+import type { StripeConfig } from "@/server/services/gateway-config";
 
 // Track processed Stripe event IDs to prevent duplicate processing.
 // Entries auto-expire after 24 hours. The in-memory map is the fast path for
@@ -57,6 +62,17 @@ export async function POST(req: NextRequest) {
     return webhookJson({ received: true });
   }
 
+  // A client-portal checkout that paid several invoices at once. Its session
+  // carries multiInvoicePaymentId instead of invoiceId; the amounts to book
+  // are read from the MultiInvoicePayment rows, not from the event.
+  if (event.type.startsWith("checkout.session.")) {
+    const session = event.data.object as Stripe.Checkout.Session;
+    if (session.metadata?.multiInvoicePaymentId) {
+      await handleMultiInvoiceCheckout(event.type, session, orgId, config);
+      return ackProcessed(event.id);
+    }
+  }
+
   // Refunds: reverse the recorded payment, audit, downgrade invoice status
   // if it was fully paid via this charge. Stripe sends one charge.refunded
   // event per refund, including partials.
@@ -68,24 +84,32 @@ export async function POST(req: NextRequest) {
     if (!paymentIntentId) {
       return ackProcessed(event.id);
     }
-    const payment = await db.payment.findFirst({
+    // One row per invoice the charge paid: usually one, several when a
+    // client paid multiple invoices in one portal checkout.
+    const payments = await db.payment.findMany({
       where: { transactionId: paymentIntentId, organizationId: orgId },
       include: { invoice: true },
     });
-    if (payment) {
-      const refundedTotal = (charge.amount_refunded ?? 0) / 100;
+    const refundedTotal = (charge.amount_refunded ?? 0) / 100;
+    const fullyRefunded = (charge.amount_refunded ?? 0) >= (charge.amount ?? 0);
+    for (const payment of payments) {
       await logAudit({
         action: "STATUS_CHANGED",
         entityType: "Invoice",
         entityId: payment.invoiceId,
         entityLabel: `Invoice #${payment.invoice.number}`,
-        diff: { event: "stripe_refund", amountRefunded: refundedTotal, transactionId: paymentIntentId },
+        diff: {
+          event: "stripe_refund",
+          amountRefunded: refundedTotal,
+          transactionId: paymentIntentId,
+          ...(payments.length > 1 ? { sharedCharge: true, invoicesOnCharge: payments.length } : {}),
+        },
         organizationId: orgId,
       });
       // If the full charge has been refunded, flip the invoice back to SENT
       // so the org sees it as outstanding again. Partial refunds leave status
       // alone — accounting can issue a credit note instead.
-      if ((charge.amount_refunded ?? 0) >= (charge.amount ?? 0) && payment.invoice.status === InvoiceStatus.PAID) {
+      if (fullyRefunded && payment.invoice.status === InvoiceStatus.PAID) {
         await db.invoice.update({
           where: { id: payment.invoiceId },
           data: { status: InvoiceStatus.SENT },
@@ -94,8 +118,21 @@ export async function POST(req: NextRequest) {
     }
     // Sync first-class Refund rows (app-issued + dashboard-issued). Non-fatal.
     try {
-      const { reconcileChargeRefunds } = await import("@/server/services/refunds");
+      const { reconcileChargeRefunds, unattributedSharedRefund } = await import("@/server/services/refunds");
       await reconcileChargeRefunds(db, orgId, charge);
+      // A refund made in the Stripe dashboard on a charge that paid several
+      // invoices can't be pinned to one invoice automatically.
+      const gap = await unattributedSharedRefund(db, orgId, charge);
+      if (gap) {
+        const { notifyOrgAdmins } = await import("@/server/services/notifications");
+        const numbers = payments.map((p) => `#${p.invoice.number}`).join(", ");
+        await notifyOrgAdmins(orgId, {
+          type: "INVOICE_PAID",
+          title: "A refund in Stripe needs recording",
+          body: `${gap.amount.toFixed(2)} ${(charge.currency ?? "").toUpperCase()} was refunded in Stripe on one payment that covered invoices ${numbers}. Stripe doesn't say which invoice it was for, so record it on the right invoice.`,
+          link: "/invoices",
+        });
+      }
     } catch (err) {
       console.error("[stripe-webhook] Refund reconcile failed:", err);
     }
@@ -158,6 +195,25 @@ export async function POST(req: NextRequest) {
   if (event.type === "payment_intent.payment_failed" || event.type === "payment_intent.canceled") {
     const intent = event.data.object as Stripe.PaymentIntent;
     const invoiceId = intent.metadata?.invoiceId;
+    const multiInvoicePaymentId = intent.metadata?.multiInvoicePaymentId;
+    if (multiInvoicePaymentId && !invoiceId) {
+      const covered = await multiInvoicePaymentInvoices(db, orgId, multiInvoicePaymentId);
+      for (const inv of covered) {
+        await logAudit({
+          action: "STATUS_CHANGED",
+          entityType: "Invoice",
+          entityId: inv.id,
+          entityLabel: `Invoice #${inv.number}`,
+          diff: {
+            event: event.type,
+            multiInvoicePaymentId,
+            failureMessage: intent.last_payment_error?.message ?? null,
+            failureCode: intent.last_payment_error?.code ?? null,
+          },
+          organizationId: orgId,
+        });
+      }
+    }
     if (invoiceId) {
       const invoice = await db.invoice.findFirst({
         where: { id: invoiceId, organizationId: orgId },
@@ -300,7 +356,7 @@ export async function POST(req: NextRequest) {
       });
     } catch (err) {
       // Lost the race with the inline path between the existence check above and
-      // the insert: the (organizationId, transactionId) unique index rejected the
+      // the insert: the (organizationId, transactionId, invoiceId) unique index rejected the
       // duplicate, which means the payment IS recorded. Ack so Stripe stops
       // retrying an event that has nothing left to do.
       if ((err as { code?: string })?.code === "P2002") {
@@ -436,7 +492,45 @@ export async function POST(req: NextRequest) {
 
     // Idempotency: skip if fully paid AND no specific installment targeted
     if (invoice.status === InvoiceStatus.PAID && !partialPaymentId) {
-      return webhookJson({ received: true });
+      const capturedId = (session.payment_intent as string | undefined) ?? session.id;
+      const recorded = await db.payment.findFirst({
+        where: { transactionId: capturedId, invoiceId, organizationId: orgId },
+        select: { id: true },
+      });
+      if (recorded || session.payment_status !== "paid") {
+        return webhookJson({ received: true });
+      }
+      // Paid by another route (e.g. a multi-invoice portal checkout) while
+      // this session was open: Stripe has the money and nothing records it.
+      // Book it on the invoice so it can be refunded from the app; the
+      // (organizationId, transactionId) key makes a retry a no-op.
+      try {
+        await db.payment.create({
+          data: {
+            amount: (session.amount_total ?? 0) / 100,
+            method: "stripe",
+            transactionId: capturedId,
+            invoiceId,
+            organizationId: orgId,
+            notes: "Overpayment: the invoice was already paid when this checkout completed",
+          },
+        });
+      } catch (err) {
+        if ((err as { code?: string })?.code !== "P2002") throw err;
+        return ackProcessed(event.id);
+      }
+      try {
+        const { notifyOrgAdmins } = await import("@/server/services/notifications");
+        await notifyOrgAdmins(orgId, {
+          type: "INVOICE_PAID",
+          title: `Invoice #${invoice.number} was paid twice`,
+          body: `A ${((session.amount_total ?? 0) / 100).toFixed(2)} card or bank payment landed after the invoice was already paid. It's recorded on the invoice as an overpayment; refund it or apply it as credit.`,
+          link: `/invoices/${invoiceId}`,
+        });
+      } catch (err) {
+        console.error("[stripe-webhook] overpayment notify failed:", err);
+      }
+      return ackProcessed(event.id);
     }
 
     const amountTotal = session.amount_total ?? 0;
@@ -716,4 +810,164 @@ export async function POST(req: NextRequest) {
 
   // Mark event as processed
   return ackProcessed(event.id);
+}
+
+/**
+ * Multi-invoice portal checkout events. The settlement service books the
+ * payments in one transaction; everything here is follow-up that must not
+ * unwind it (each step is non-fatal), mirroring the single-invoice path.
+ */
+async function handleMultiInvoiceCheckout(
+  eventType: string,
+  session: Stripe.Checkout.Session,
+  orgId: string,
+  config: StripeConfig,
+): Promise<void> {
+  const outcome = await applyMultiInvoiceCheckoutEvent(db, { orgId, eventType, session });
+  const multiInvoicePaymentId = session.metadata?.multiInvoicePaymentId;
+
+  const notify = async (input: { title: string; body: string; link: string; type: "INVOICE_PAID" | "INVOICE_OVERDUE" }) => {
+    try {
+      const { notifyOrgAdmins } = await import("@/server/services/notifications");
+      await notifyOrgAdmins(orgId, input);
+    } catch (err) {
+      console.error("[stripe-webhook] multi-invoice notify failed:", err);
+    }
+  };
+
+  if (outcome.kind === "mismatch") {
+    // Signed by this org's Stripe account but not what we priced. Book
+    // nothing and make sure a person looks at it.
+    console.error(
+      `[stripe-webhook] multi-invoice payment ${multiInvoicePaymentId} session ${session.id}: ${outcome.reason}`,
+    );
+    if (eventType === "checkout.session.completed" || eventType === "checkout.session.async_payment_succeeded") {
+      await notify({
+        type: "INVOICE_PAID",
+        title: "A client-portal payment needs checking",
+        body: `Stripe reported a ${((session.amount_total ?? 0) / 100).toFixed(2)} ${(session.currency ?? "").toUpperCase()} payment for several invoices that didn't match what the portal priced, so it wasn't recorded. Check it in Stripe and record it by hand.`,
+        link: "/invoices",
+      });
+    }
+    return;
+  }
+
+  if (outcome.kind === "processing" || outcome.kind === "failed") {
+    const invoices = await db.invoice.findMany({
+      where: { id: { in: outcome.invoiceIds }, organizationId: orgId },
+      select: { id: true, number: true },
+    });
+    for (const inv of invoices) {
+      await logAudit({
+        action: "STATUS_CHANGED",
+        entityType: "Invoice",
+        entityId: inv.id,
+        entityLabel: `Invoice #${inv.number}`,
+        diff: {
+          event: outcome.kind === "processing" ? "bank_debit_processing" : eventType,
+          sessionId: session.id,
+          multiInvoicePaymentId,
+        },
+        organizationId: orgId,
+      }).catch(() => {});
+    }
+    if (outcome.kind === "failed") {
+      await notify({
+        type: "INVOICE_OVERDUE",
+        title: `Bank debit failed for ${invoices.length} invoices`,
+        body: `A client's bank payment for invoices ${invoices.map((i) => `#${i.number}`).join(", ")} did not clear. The invoices remain unpaid.`,
+        link: "/invoices",
+      });
+    }
+    return;
+  }
+
+  if (outcome.kind !== "settled") return;
+
+  // Save the Stripe customer and card for future auto-charges, against the
+  // client the checkout was created for.
+  const customerId = typeof session.customer === "string" ? session.customer : session.customer?.id;
+  if (customerId) {
+    await db.client
+      .update({ where: { id: outcome.clientId, organizationId: orgId }, data: { stripeCustomerId: customerId } })
+      .catch((err) => console.error("[stripe-webhook] Failed to save customer:", err));
+  }
+  const stripeClient = getStripeClient(config.secretKey);
+  if (outcome.paymentIntentId.startsWith("pi_")) {
+    try {
+      await saveStripeCard({
+        stripeClient,
+        paymentIntentId: outcome.paymentIntentId,
+        clientId: outcome.clientId,
+        organizationId: orgId,
+      });
+    } catch (err) {
+      console.error("Failed to save card details:", err);
+    }
+  }
+
+  for (const inv of outcome.invoices) {
+    await logAudit({
+      action: "PAYMENT_RECEIVED",
+      entityType: "Invoice",
+      entityId: inv.invoiceId,
+      entityLabel: `Invoice #${inv.number}`,
+      diff: {
+        method: "stripe",
+        amount: inv.paymentCents / 100,
+        transactionId: outcome.paymentIntentId,
+        multiInvoicePaymentId,
+        invoicesOnCharge: outcome.invoices.length,
+      },
+      organizationId: orgId,
+    }).catch(() => {});
+
+    if (inv.paymentCents > 0) {
+      try {
+        await sendPaymentReceiptEmail({
+          invoiceId: inv.invoiceId,
+          amountPaid: inv.paymentCents / 100,
+          organizationId: orgId,
+        });
+      } catch (err) {
+        console.error("[stripe-webhook] Failed to send payment receipt email:", err);
+      }
+    }
+
+    if (inv.paidInFull) {
+      try {
+        const { promoteStripeTaxCalculation } = await import("@/server/services/stripe-tax-transaction");
+        const result = await promoteStripeTaxCalculation({
+          db,
+          stripe: stripeClient,
+          invoiceId: inv.invoiceId,
+          reference: inv.number,
+        });
+        if (!result.transactionId && result.reason) {
+          console.error("[stripe-webhook] Tax promotion skipped:", result.reason);
+        }
+      } catch (err) {
+        console.error("[stripe-webhook] Tax promotion threw:", err);
+      }
+    }
+
+    try {
+      const { inngest: inngestClient } = await import("@/inngest/client");
+      await inngestClient.send({
+        name: "invoice/payment.received",
+        data: { invoiceId: inv.invoiceId, trigger: "PAYMENT_RECEIVED" },
+      });
+    } catch {
+      // Non-fatal
+    }
+  }
+
+  if (outcome.excessCents > 0) {
+    await notify({
+      type: "INVOICE_PAID",
+      title: "A client-portal payment was more than was owed",
+      body: `A client paid ${(outcome.chargedCents / 100).toFixed(2)} for ${outcome.invoices.length} invoices, but ${(outcome.excessCents / 100).toFixed(2)} of it no longer applied to them (an invoice was paid or changed while the client was checking out). That amount was added to the client's credit balance. If you refund it in Stripe instead, lower the client's credit balance by the same amount.`,
+      link: `/clients/${outcome.clientId}`,
+    });
+  }
 }

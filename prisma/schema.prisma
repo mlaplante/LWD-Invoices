@@ -10,7 +10,7 @@ datasource db {
 // ─── PARTIAL INDEXES: live in raw SQL, NOT declarable here ────────────────────
 //
 // Postgres partial indexes (`CREATE INDEX ... WHERE <predicate>`) have no Prisma
-// DSL equivalent, so the 11 below exist only in prisma/migrations/*.sql. Prisma
+// DSL equivalent, so the 12 below exist only in prisma/migrations/*.sql. Prisma
 // cannot see them, which means `prisma migrate dev` will propose DROP INDEX for
 // each one and `prisma db push` will drop them outright. Both are wrong — these
 // are load-bearing. If a generated migration contains any of these names,
@@ -32,9 +32,13 @@ datasource db {
 //                                       constraint: it is what enforces one active period
 //                                       per retainer. Dropping it is a correctness bug,
 //                                       not just a slow query.
+//   Payment.Payment_organizationId_transactionId_single_key
+//                                       UNIQUE, WHERE "multiInvoicePaymentId" IS NULL ← data
+//                                       constraint: one payment row per PaymentIntent
+//                                       outside multi-invoice portal checkouts.
 //
 // Every other index that exists in the database IS declared below, so a
-// `migrate dev` diff should mention nothing but these 11.
+// `migrate dev` diff should mention nothing but these 12.
 //
 // ─── Enums ────────────────────────────────────────────────────────────────────
 
@@ -390,6 +394,7 @@ model Organization {
   reminderSequences       ReminderSequence[]
   automationRules         AutomationRule[]
   savedPaymentMethods     SavedPaymentMethod[]
+  multiInvoicePayments     MultiInvoicePayment[]
   emailEvents             EmailEvent[]
   inboundEmails           InboundEmail[]
   inboundEmailTriages     InboundEmailTriage[]
@@ -576,6 +581,7 @@ model Client {
   inboundEmails         InboundEmail[]
   disputes              Dispute[]
   emailPreferences      ClientEmailPreference[]
+  multiInvoicePayments MultiInvoicePayment[]
 
   @@index([organizationId, isArchived])
 }
@@ -794,6 +800,7 @@ model Invoice {
   signatureAuditLogs      SignatureAuditLog[]
   lateFeeEntries          LateFeeEntry[]
   retainerTransactions    RetainerTransaction[]
+  multiInvoicePaymentAllocations MultiInvoicePaymentAllocation[]
   reminderLogs            ReminderLog[]
   manualReminders         InvoiceReminder[]
   automationRuns          AutomationRun[]
@@ -933,17 +940,27 @@ model Payment {
   organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
   unmatchedPaymentId String?
   unmatchedPayment   UnmatchedPayment? @relation(fields: [unmatchedPaymentId], references: [id], onDelete: SetNull)
+  // Set when this row is one invoice's share of a client-portal checkout that
+  // paid several invoices with one Stripe charge. Every share carries the same
+  // PaymentIntent id in transactionId.
+  multiInvoicePaymentId String?
+  multiInvoicePayment   MultiInvoicePayment? @relation(fields: [multiInvoicePaymentId], references: [id], onDelete: SetNull)
   disputes       Dispute[]
   refunds        Refund[]
 
   createdAt DateTime @default(now())
 
-  // One payment row per processor transaction. Every Stripe path writes the
-  // PaymentIntent id here, so this makes double-recording impossible no matter
-  // how the inline charge path and the payment_intent.succeeded webhook backstop
-  // interleave. Postgres treats NULLs as distinct, so manually recorded payments
-  // (cash, bank transfer) with no transaction id are unaffected.
-  @@unique([organizationId, transactionId])
+  // One payment row per processor transaction per invoice. Every Stripe path
+  // writes the PaymentIntent id here, so this makes double-recording a charge
+  // on an invoice impossible no matter how the inline charge path and the
+  // payment_intent.succeeded webhook backstop interleave. invoiceId is part of
+  // the key so one multi-invoice portal charge can record one row on each
+  // invoice it paid. Outside those checkouts a raw-SQL partial index still
+  // allows one row per PaymentIntent (see the partial-index list at the top).
+  // Postgres treats NULLs as distinct, so manually recorded payments (cash,
+  // bank transfer) with no transaction id are unaffected.
+  @@unique([organizationId, transactionId, invoiceId])
+  @@index([multiInvoicePaymentId])
   @@index([organizationId, paidAt])
   @@index([organizationId, invoiceId])
   @@index([invoiceId])
@@ -1626,6 +1643,7 @@ model EmailAutomation {
   logs            EmailAutomationLog[]
   createdAt       DateTime                @default(now())
   updatedAt       DateTime                @updatedAt
+
   @@index([organizationId, trigger])
   @@index([enabled])
 }
@@ -2482,4 +2500,63 @@ model OutboundWebhookDelivery {
 
   @@index([webhookId, createdAt(sort: Desc)])
   @@index([organizationId, createdAt])
+}
+
+// ─── Multi-invoice portal payments ──────────────────────────────────────────
+// One client-portal Stripe Checkout that pays several of a client's invoices
+// with a single charge. The server computes every invoice's share when the
+// checkout is created and stores it here; the webhook books exactly these
+// shares, never amounts read from the request or from Stripe metadata.
+
+enum MultiInvoicePaymentStatus {
+  PENDING // checkout created, not paid yet
+  PROCESSING // bank debit submitted, funds not settled
+  PAID // payments recorded on every invoice
+  FAILED // bank debit failed
+  EXPIRED // checkout expired or was replaced by a newer one
+}
+
+model MultiInvoicePayment {
+  id              String                    @id @default(cuid())
+  status          MultiInvoicePaymentStatus @default(PENDING)
+  stripeSessionId String?                   @unique
+  paymentIntentId String?
+  currencyCode    String
+  // "card" | "bank_debit"
+  paymentMethod   String                    @default("card")
+  // Sum of the invoice shares, before any card or bank-debit surcharge.
+  baseAmount      Decimal                   @db.Decimal(20, 2)
+  surchargeAmount Decimal                   @default(0) @db.Decimal(20, 2)
+  // What Stripe charges: baseAmount + surchargeAmount.
+  totalAmount     Decimal                   @db.Decimal(20, 2)
+  paidAt          DateTime?
+
+  clientId       String
+  client         Client                          @relation(fields: [clientId], references: [id], onDelete: Cascade)
+  organizationId String
+  organization   Organization                    @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  allocations    MultiInvoicePaymentAllocation[]
+  payments       Payment[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([organizationId, clientId, status])
+}
+
+model MultiInvoicePaymentAllocation {
+  id                    String              @id @default(cuid())
+  multiInvoicePaymentId String
+  multiInvoicePayment   MultiInvoicePayment @relation(fields: [multiInvoicePaymentId], references: [id], onDelete: Cascade)
+  invoiceId             String
+  invoice               Invoice             @relation(fields: [invoiceId], references: [id], onDelete: Cascade)
+  // The invoice's share of the charge before surcharge, already net of any
+  // early-pay discount.
+  amount                Decimal             @db.Decimal(20, 2)
+  surchargeAmount       Decimal             @default(0) @db.Decimal(20, 2)
+  // Early-pay discount this share was priced with; booked at settlement.
+  earlyPayDiscount      Decimal             @default(0) @db.Decimal(20, 2)
+
+  @@unique([multiInvoicePaymentId, invoiceId])
+  @@index([invoiceId])
 }

@@ -249,16 +249,25 @@ export async function reconcileChargeRefunds(
     typeof charge.payment_intent === "string"
       ? charge.payment_intent
       : charge.payment_intent?.id;
-  const payment = paymentIntentId
-    ? await db.payment.findFirst({
+  // Usually one payment per charge; several when a client paid multiple
+  // invoices in one portal checkout (they share the PaymentIntent id).
+  const payments = paymentIntentId
+    ? await db.payment.findMany({
         where: { transactionId: paymentIntentId, organizationId: orgId },
-        select: { id: true, invoiceId: true },
+        select: { id: true, invoiceId: true, multiInvoicePaymentId: true },
       })
-    : null;
-  if (!payment) return { reconciled: 0 };
+    : [];
+  if (payments.length === 0) return { reconciled: 0 };
 
   let reconciled = 0;
   for (const r of refunds) {
+    const payment = pickRefundPayment(payments, r);
+    if (!payment) {
+      // A refund made in the Stripe dashboard on a charge that paid several
+      // invoices doesn't say which invoice it's for. Leave it unattributed
+      // (the webhook tells an admin) rather than guess.
+      continue;
+    }
     const status = mapStripeRefundStatus(r.status);
     // stripeRefundId is @unique — upsert does the exists-check and the write
     // in one round-trip, and is race-safe against concurrent webhook retries.
@@ -280,4 +289,52 @@ export async function reconcileChargeRefunds(
     reconciled++;
   }
   return { reconciled };
+}
+
+/**
+ * Which payment row a Stripe refund belongs to. A single-invoice charge has
+ * one row, so it's that one. On a shared charge only a refund issued from the
+ * app (which stamps metadata.paymentId) can be attributed.
+ */
+export function pickRefundPayment<T extends { id: string; multiInvoicePaymentId?: string | null }>(
+  payments: T[],
+  refund: { metadata?: Stripe.Metadata | null },
+): T | null {
+  // A multi-invoice charge is shared even when only one of its invoices got a
+  // payment row (the rest went to client credit), so it never falls back to
+  // "the only row".
+  const shared = payments.some((p) => p.multiInvoicePaymentId);
+  if (payments.length === 1 && !shared) return payments[0];
+  const tagged = refund.metadata?.paymentId;
+  return (tagged && payments.find((p) => p.id === tagged)) || null;
+}
+
+/**
+ * Amount Stripe has refunded on a shared (multi-invoice) charge beyond what
+ * the app has Refund rows for, in the charge's major unit. Positive means a
+ * refund was made outside the app and needs attributing to an invoice.
+ */
+export async function unattributedSharedRefund(
+  db: typeof Db,
+  orgId: string,
+  charge: Stripe.Charge,
+): Promise<{ amount: number; invoiceIds: string[] } | null> {
+  const paymentIntentId =
+    typeof charge.payment_intent === "string" ? charge.payment_intent : charge.payment_intent?.id;
+  if (!paymentIntentId) return null;
+  const payments = await db.payment.findMany({
+    where: { transactionId: paymentIntentId, organizationId: orgId },
+    select: { id: true, invoiceId: true, multiInvoicePaymentId: true },
+  });
+  if (!payments.some((p) => p.multiInvoicePaymentId)) return null;
+  const agg = await db.refund.aggregate({
+    where: {
+      paymentId: { in: payments.map((p) => p.id) },
+      status: { in: [RefundStatus.PENDING, RefundStatus.SUCCEEDED] },
+    },
+    _sum: { amount: true },
+  });
+  const recorded = Math.round(toNum(agg._sum.amount) * 100);
+  const gap = (charge.amount_refunded ?? 0) - recorded;
+  return gap > 0 ? { amount: gap / 100, invoiceIds: payments.map((p) => p.invoiceId) } : null;
 }

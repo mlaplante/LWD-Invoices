@@ -274,7 +274,7 @@ export async function POST(
       303
     );
   } catch (err: unknown) {
-    // The (organizationId, transactionId) unique index rejected the insert, so
+    // The (organizationId, transactionId, invoiceId) unique index rejected the insert, so
     // the payment_intent.succeeded backstop recorded this charge first. The
     // money is captured AND recorded — showing "Payment failed" here would push
     // the client into a retry, so treat it as the success it is.

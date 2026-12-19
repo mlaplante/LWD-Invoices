@@ -63,12 +63,18 @@ export async function upsertDisputeFromStripe(
   const chargeId = idOf(dispute.charge);
 
   // Match the originating payment by PaymentIntent id (how we store transactionId).
-  const payment = paymentIntentId
-    ? await db.payment.findFirst({
+  // A charge that paid several invoices in one portal checkout has a payment
+  // row per invoice. The dispute is on the whole charge, so it links to the
+  // client but to no single payment or invoice.
+  const matches = paymentIntentId
+    ? await db.payment.findMany({
         where: { transactionId: paymentIntentId, organizationId: orgId },
         select: { id: true, invoiceId: true, invoice: { select: { number: true, clientId: true, client: { select: { name: true } } } } },
+        take: 2,
       })
-    : null;
+    : [];
+  const payment = matches.length === 1 ? matches[0] : null;
+  const sharedClient = matches.length > 1 ? matches[0].invoice : null;
 
   const status = normalizeDisputeStatus(dispute.status);
   const evidenceDueBy =
@@ -88,7 +94,7 @@ export async function upsertDisputeFromStripe(
     isRefundable: dispute.is_charge_refundable ?? true,
     paymentId: payment?.id ?? null,
     invoiceId: payment?.invoiceId ?? null,
-    clientId: payment?.invoice?.clientId ?? null,
+    clientId: payment?.invoice?.clientId ?? sharedClient?.clientId ?? null,
   };
 
   const existing = await db.dispute.findUnique({
@@ -104,7 +110,7 @@ export async function upsertDisputeFromStripe(
       status,
       invoiceId: payment?.invoiceId ?? null,
       invoiceNumber: payment?.invoice?.number ?? null,
-      clientName: payment?.invoice?.client?.name ?? null,
+      clientName: payment?.invoice?.client?.name ?? sharedClient?.client?.name ?? null,
     };
   }
 
@@ -118,6 +124,6 @@ export async function upsertDisputeFromStripe(
     status,
     invoiceId: payment?.invoiceId ?? null,
     invoiceNumber: payment?.invoice?.number ?? null,
-    clientName: payment?.invoice?.client?.name ?? null,
+    clientName: payment?.invoice?.client?.name ?? sharedClient?.client?.name ?? null,
   };
 }

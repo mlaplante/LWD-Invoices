@@ -21,10 +21,35 @@ import {
 } from "../services/signature";
 import { getPortalSessionSecret, verifyPortalSession } from "@/lib/portal-session";
 import { createRateLimiter } from "@/lib/rate-limit";
+import { getAppUrl } from "@/lib/app-url";
+import {
+  MAX_MULTI_INVOICES,
+  MultiInvoicePaymentError,
+} from "../services/multi-invoice-payment-math";
 
 // Each comment emails every org admin, so an unthrottled token holder could
 // flood their inboxes. 10 comments per portal token per 15 minutes.
 const commentLimiter = createRateLimiter({ limit: 10, windowMs: 15 * 60_000 });
+
+// Each multi-invoice checkout calls Stripe several times (look up and expire
+// earlier checkouts, create a customer and a session). 10 per client per 5 minutes.
+const multiPayLimiter = createRateLimiter({ limit: 10, windowMs: 5 * 60_000 });
+
+const MULTI_PAY_ERROR_CODES: Record<
+  MultiInvoicePaymentError["code"],
+  "NOT_FOUND" | "BAD_REQUEST" | "CONFLICT" | "PRECONDITION_FAILED"
+> = {
+  NOT_FOUND: "NOT_FOUND",
+  DUPLICATE: "BAD_REQUEST",
+  TOO_MANY: "BAD_REQUEST",
+  NOT_PAYABLE: "BAD_REQUEST",
+  NOTHING_DUE: "BAD_REQUEST",
+  MIXED_CURRENCY: "BAD_REQUEST",
+  PAYMENT_IN_PROGRESS: "CONFLICT",
+  PAYMENT_JUST_MADE: "CONFLICT",
+  GATEWAY_UNAVAILABLE: "PRECONDITION_FAILED",
+  METHOD_UNAVAILABLE: "PRECONDITION_FAILED",
+};
 
 const PAYABLE_STATUSES: InvoiceStatus[] = [
   InvoiceStatus.SENT,
@@ -494,6 +519,55 @@ export const portalRouter = router({
         "@/server/services/portal-hours-retainers"
       );
       return listPortalRetainers(ctx.db, client.id);
+    }),
+
+  /**
+   * Pay several of the signed-in client's invoices with one Stripe Checkout.
+   * Dashboard session only: the client comes from the session, the request
+   * names invoice ids, and every amount is computed server-side.
+   */
+  payInvoices: publicProcedure
+    .input(
+      z.object({
+        clientToken: z.string().min(1).max(200),
+        invoiceIds: z.array(z.string().min(1).max(64)).min(1).max(MAX_MULTI_INVOICES),
+        paymentMethod: z.enum(["card", "bank_debit"]).default("card"),
+      }),
+    )
+    .mutation(async ({ ctx, input }) => {
+      const client = await requireDashboardSession(ctx.db, input.clientToken);
+      if (multiPayLimiter.isLimited(client.id)) {
+        throw new TRPCError({
+          code: "TOO_MANY_REQUESTS",
+          message: "Too many payment attempts. Please try again in a few minutes.",
+        });
+      }
+
+      const { createMultiInvoiceCheckout } = await import(
+        "../services/multi-invoice-payment"
+      );
+      try {
+        const { url } = await createMultiInvoiceCheckout({
+          db: ctx.db,
+          clientId: client.id,
+          organizationId: client.organizationId,
+          clientToken: input.clientToken,
+          invoiceIds: input.invoiceIds,
+          paymentMethod: input.paymentMethod,
+          appUrl: await getAppUrl(),
+        });
+        return { url };
+      } catch (err) {
+        if (err instanceof MultiInvoicePaymentError) {
+          throw new TRPCError({ code: MULTI_PAY_ERROR_CODES[err.code], message: err.message });
+        }
+        // Stripe and database errors can carry account or internal detail.
+        console.error("[portal.payInvoices] checkout failed:", err);
+        throw new TRPCError({
+          code: "INTERNAL_SERVER_ERROR",
+          message: "Could not start the payment. Please try again.",
+        });
+      }
     }),
 
   savedCards: publicProcedure
