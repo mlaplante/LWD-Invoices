@@ -44,6 +44,11 @@ describe("isPublicIp", () => {
     "64:ff9b::a9fe:a9fe", // NAT64 → 169.254.169.254
     "2002:c0a8:0101::1", // 6to4 → 192.168.1.1
     "fe80::1%eth0",
+    "64:ff9b:1::a00:1", // local-use NAT64 → 10.0.0.1
+    "::ffff:0:7f00:1", // SIIT → 127.0.0.1
+    "3fff::1", // documentation
+    "5f00::1", // SRv6
+    "4000::1", // outside global unicast
     "not-an-ip",
     "",
   ])("blocks %s", (ip) => {

@@ -51,6 +51,11 @@ export interface WebhookEventInput {
    */
   data?: Record<string, unknown> | null;
   occurredAt?: string;
+  /**
+   * Stable id for the event. Fan-out derives it from the triggering Inngest
+   * event, so a retried fan-out reuses it and receivers can dedupe.
+   */
+  eventId?: string;
 }
 
 export interface WebhookPayload {
@@ -168,9 +173,9 @@ export function buildWebhookPayload(args: {
 
 /**
  * Creates one PENDING delivery per active webhook subscribed to the event
- * and returns their ids for the caller to dispatch.
+ * and returns them for the caller to dispatch.
  */
-export async function fanOutWebhookEvent(db: Db, input: WebhookEventInput): Promise<string[]> {
+export async function fanOutWebhookEvent(db: Db, input: WebhookEventInput): Promise<DeliveryRef[]> {
   if (!isWebhookEventName(input.event)) return [];
 
   const webhooks = await db.outboundWebhook.findMany({
@@ -200,6 +205,7 @@ export async function fanOutWebhookEvent(db: Db, input: WebhookEventInput): Prom
   if (!isDelete && data === null) return [];
 
   const payload = buildWebhookPayload({
+    eventId: input.eventId,
     name: input.event,
     object: webhookObjectFor(input.event),
     objectId: input.objectId,
@@ -208,7 +214,7 @@ export async function fanOutWebhookEvent(db: Db, input: WebhookEventInput): Prom
     data,
   });
 
-  const ids: string[] = [];
+  const refs: DeliveryRef[] = [];
   for (const webhookId of authorized) {
     const row = await db.outboundWebhookDelivery.create({
       data: {
@@ -220,15 +226,33 @@ export async function fanOutWebhookEvent(db: Db, input: WebhookEventInput): Prom
       },
       select: { id: true },
     });
-    ids.push(row.id);
+    refs.push({ id: row.id, webhookId });
   }
-  return ids;
+  return refs;
 }
 
-export async function dispatchDeliveries(ids: string[], sender?: InngestSender): Promise<void> {
-  if (ids.length === 0) return;
+export type DeliveryRef = { id: string; webhookId: string };
+
+/** Inngest events that deliver the given rows (webhookId keys concurrency). */
+export function deliveryEvents(refs: DeliveryRef[]) {
+  return refs.map((r) => ({ name: WEBHOOK_DELIVER_TRIGGER, data: { deliveryId: r.id, webhookId: r.webhookId } }));
+}
+
+export async function dispatchDeliveries(refs: DeliveryRef[], sender?: InngestSender): Promise<void> {
+  if (refs.length === 0) return;
   const client = sender ?? (await getInngest());
-  await client.send(ids.map((deliveryId) => ({ name: WEBHOOK_DELIVER_TRIGGER, data: { deliveryId } })));
+  await client.send(deliveryEvents(refs));
+}
+
+/** Deliveries older than this are deleted by the daily cleanup. */
+export const DELIVERY_RETENTION_DAYS = 30;
+
+export async function pruneOldDeliveries(db: Db, now: Date = new Date()): Promise<number> {
+  const cutoff = new Date(now.getTime() - DELIVERY_RETENTION_DAYS * 24 * 60 * 60 * 1000);
+  const res = await db.outboundWebhookDelivery.deleteMany({
+    where: { createdAt: { lt: cutoff }, status: { not: "PENDING" } },
+  });
+  return res.count;
 }
 
 export interface AttemptOptions {

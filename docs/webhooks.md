@@ -74,7 +74,9 @@ A delivery succeeds when your URL answers with a `2xx` status within 10 seconds.
 
 Delivery is **at least once**. Use `LWD-Event-Id` (or `id` in the body) to ignore an event you've already handled.
 
-**Deliveries** shows the last 50 for each webhook: the event, the status, what your URL answered (first 1,000 characters) and the body that was sent. **Redeliver** sends an event again with the same event id and body.
+At most 3 deliveries go to one webhook at a time, so a bulk send doesn't hit your URL with hundreds of requests at once.
+
+**Deliveries** shows the last 50 for each webhook: the event, the status, what your URL answered (first 1,000 characters) and the body that was sent. **Redeliver** sends an event again with the same event id and body. The log keeps 30 days. **Send test** and **Redeliver** are limited to 20 a minute per organization.
 
 ## Which URLs are allowed
 
@@ -82,7 +84,9 @@ So that webhooks can't be used to reach private systems, a URL must:
 
 - start with `https://`, use the standard port (443) and have no user name or password in it;
 - have a public host name: not `localhost`, a bare name like `intranet`, or a `.local`, `.internal`, `.lan`, `.home.arpa` or similar name;
-- not be, or resolve to, a private, loopback, link-local (including cloud metadata at `169.254.169.254`), CGNAT, multicast or reserved IPv4 or IPv6 address. IPv4-mapped, NAT64 and 6to4 IPv6 addresses are judged by the IPv4 address inside them. If a host resolves to several addresses, all of them must be public.
+- not be, or resolve to, a private, loopback, link-local (including cloud metadata at `169.254.169.254`), CGNAT, multicast or reserved IPv4 address, or any IPv6 address outside global unicast (`2000::/3`) or in its reserved blocks. IPv4-mapped, SIIT, NAT64 and 6to4 IPv6 addresses are judged by the IPv4 address inside them. If a host resolves to several addresses, all of them must be public.
+
+A host that doesn't resolve and a host that resolves to a private address get the same error, so the check can't be used to find out which internal host names exist.
 
 The host name is checked when you save the webhook and again when each delivery connects, inside the connection's own DNS lookup, so a host that later points at a private address is refused. Redirects are never followed: a `3xx` answer fails the delivery.
 

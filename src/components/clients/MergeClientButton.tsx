@@ -43,6 +43,7 @@ export function MergeClientButton({ clientId, clientName }: Props) {
   const merge = trpc.clients.merge.useMutation({
     onSuccess: (res) => {
       toast.success(`Merged ${res.mergedClientName} into ${clientName}`);
+      if (res.autoChargeTurnedOff) toast.warning("Auto-charge was turned off for this client.");
       setOpen(false);
       setMergeId(null);
       router.refresh();
@@ -108,8 +109,20 @@ export function MergeClientButton({ clientId, clientName }: Props) {
                 {preview.data.hasRetainer && <li>The retainer balance and history move</li>}
                 <li>Credit balances add up; CC emails, tags and notes are combined</li>
                 <li>Contact details {clientName} is missing are copied over</li>
-                <li>The duplicate&apos;s client portal link stops working</li>
+                <li>The duplicate&apos;s client portal link stops working; its invoice links open {clientName}&apos;s portal</li>
+                {preview.data.passphraseWillCarryOver && (
+                  <li>The duplicate&apos;s portal passphrase now protects {clientName}&apos;s portal too</li>
+                )}
+                {preview.data.keepHasPassphrase && (
+                  <li>The duplicate&apos;s invoice links will ask for {clientName}&apos;s portal passphrase</li>
+                )}
               </ul>
+              {preview.data.autoChargeWillTurnOff && (
+                <p className="rounded bg-warning/10 p-2 text-warning-foreground">
+                  Only one of the two clients has auto-charge on, so it will be turned off for {clientName}. Turn it
+                  back on afterwards if the client has agreed to autopay for all their invoices.
+                </p>
+              )}
               {preview.data.savedPaymentMethodsWillBeRemoved > 0 && (
                 <p className="rounded bg-warning/10 p-2 text-warning-foreground">
                   {preview.data.savedPaymentMethodsWillBeRemoved} saved payment method(s) belong to a different Stripe customer

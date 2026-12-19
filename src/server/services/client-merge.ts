@@ -15,9 +15,11 @@ import { normalizeTags } from "./client-csv";
  * payment methods where Stripe allows it, and email opt-outs.
  *
  * What the kept client keeps: its own name, portal link, passphrase, Stripe
- * customer, auto-charge and credit-hold settings. Contact details it lacks
- * are filled from the duplicate; credit balances add up; CC emails and tags
- * are combined.
+ * customer and credit-hold settings. Contact details it lacks are filled from
+ * the duplicate; credit balances add up; CC emails and tags are combined.
+ * Safety rules: a passphrase on either record protects the merged one,
+ * auto-charge stays on only if both records had it on, moved cards never
+ * become the default, and a bounced or complained address stays suppressed.
  */
 
 export const MAX_MERGED_CC_EMAILS = 10;
@@ -38,6 +40,10 @@ const MERGE_CLIENT_SELECT = {
   notes: true,
   stripeCustomerId: true,
   creditBalance: true,
+  autoChargeEnabled: true,
+  portalPassphraseHash: true,
+  emailBouncedAt: true,
+  emailComplainedAt: true,
 } satisfies Prisma.ClientSelect;
 
 export type MergeClientRow = Prisma.ClientGetPayload<{ select: typeof MERGE_CLIENT_SELECT }>;
@@ -64,9 +70,19 @@ export function planMergedClientFields(keep: MergeClientRow, merge: MergeClientR
     ccEmails: string[];
     tags: string[];
     stripeCustomerId?: string | null;
+    autoChargeEnabled?: boolean;
+    portalPassphraseHash?: string | null;
+    emailBouncedAt?: Date | null;
+    emailComplainedAt?: Date | null;
   } = { ccEmails: [], tags: [] };
 
-  if (blank(keep.email) && !blank(merge.email)) data.email = merge.email;
+  const mergeEmailSuppressed = merge.emailBouncedAt !== null || merge.emailComplainedAt !== null;
+  if (blank(keep.email) && !blank(merge.email)) {
+    data.email = merge.email;
+    // The address keeps its bounce / spam-complaint state with it.
+    data.emailBouncedAt = merge.emailBouncedAt;
+    data.emailComplainedAt = merge.emailComplainedAt;
+  }
   if (blank(keep.phone) && !blank(merge.phone)) data.phone = merge.phone;
   if (blank(keep.taxId) && !blank(merge.taxId)) data.taxId = merge.taxId;
 
@@ -85,7 +101,10 @@ export function planMergedClientFields(keep: MergeClientRow, merge: MergeClientR
 
   const primary = (data.email ?? keep.email ?? "").toLowerCase();
   const seen = new Set<string>(primary ? [primary] : []);
-  for (const raw of [...keep.ccEmails, ...merge.ccEmails, ...(blank(merge.email) ? [] : [merge.email as string])]) {
+  // The duplicate's own address joins the CC list unless it bounced or
+  // reported spam: suppressed addresses must stay suppressed.
+  const mergedPrimary = blank(merge.email) || mergeEmailSuppressed ? [] : [merge.email as string];
+  for (const raw of [...keep.ccEmails, ...merge.ccEmails, ...mergedPrimary]) {
     const addr = raw.trim();
     const key = addr.toLowerCase();
     if (!addr || seen.has(key)) continue;
@@ -98,6 +117,20 @@ export function planMergedClientFields(keep: MergeClientRow, merge: MergeClientR
 
   if (!keep.stripeCustomerId && merge.stripeCustomerId) {
     data.stripeCustomerId = merge.stripeCustomerId;
+  }
+
+  // Auto-charge consent was given per record. If the two records disagree,
+  // turn it off rather than start (or keep) charging cards for invoices the
+  // client never agreed to autopay; the admin can turn it back on.
+  if (keep.autoChargeEnabled !== merge.autoChargeEnabled) {
+    data.autoChargeEnabled = false;
+  }
+
+  // The duplicate's invoice links now open the kept client's portal. If only
+  // the duplicate was passphrase-protected, carry its passphrase over so those
+  // links don't become open.
+  if (!keep.portalPassphraseHash && merge.portalPassphraseHash) {
+    data.portalPassphraseHash = merge.portalPassphraseHash;
   }
   return data;
 }
@@ -130,6 +163,8 @@ export interface MergeResult {
   /** Saved payment methods dropped because they belong to another Stripe customer. */
   savedPaymentMethodsRemoved: number;
   retainerMerged: boolean;
+  /** True when auto-charge was turned off because the two clients disagreed. */
+  autoChargeTurnedOff: boolean;
 }
 
 export async function mergeClients(
@@ -140,6 +175,11 @@ export async function mergeClients(
   if (keepClientId === mergeClientId) {
     throw new TRPCError({ code: "BAD_REQUEST", message: "Pick two different clients." });
   }
+
+  // Lock both rows for the transaction. Inserts that reference either client
+  // (a new saved card, a check-in) wait for the merge and then fail on the
+  // deleted row, instead of slipping in and being cascade-deleted with it.
+  await tx.$queryRaw`SELECT id FROM "Client" WHERE id IN (${keepClientId}, ${mergeClientId}) AND "organizationId" = ${organizationId} ORDER BY id FOR UPDATE`;
 
   const [keep, merge] = await Promise.all([
     tx.client.findFirst({ where: { id: keepClientId, organizationId }, select: MERGE_CLIENT_SELECT }),
@@ -165,7 +205,16 @@ export async function mergeClients(
   let savedMoved = 0;
   let savedRemoved = 0;
   if (savedMethodsCanMove(keep, merge)) {
-    savedMoved = (await tx.savedPaymentMethod.updateMany({ where: scope, data: to })).count;
+    // Moved cards never displace the kept client's default card.
+    const keepHasDefault = await tx.savedPaymentMethod.count({
+      where: { clientId: keep.id, organizationId, isDefault: true },
+    });
+    savedMoved = (
+      await tx.savedPaymentMethod.updateMany({
+        where: scope,
+        data: keepHasDefault > 0 ? { ...to, isDefault: false } : to,
+      })
+    ).count;
   } else {
     savedRemoved = (await tx.savedPaymentMethod.deleteMany({ where: scope })).count;
   }
@@ -212,13 +261,25 @@ export async function mergeClients(
     }
   }
 
+  // Portal comments record their author by id (no foreign key).
+  await tx.comment.updateMany({
+    where: { authorClientId: merge.id, organizationId },
+    data: { authorClientId: keep.id },
+  });
+
   // The duplicate's portal sign-ins end with it.
   await tx.clientPortalSession.deleteMany({ where: { clientId: merge.id } });
 
+  const fields = planMergedClientFields(keep, merge);
+  if (fields.portalPassphraseHash) {
+    // The kept client just gained a passphrase: end its open portal sessions,
+    // as changing a passphrase does elsewhere.
+    await tx.clientPortalSession.deleteMany({ where: { clientId: keep.id } });
+  }
   await tx.client.update({
     where: { id: keep.id, organizationId },
     data: {
-      ...planMergedClientFields(keep, merge),
+      ...fields,
       creditBalance: { increment: merge.creditBalance },
     },
   });
@@ -240,5 +301,6 @@ export async function mergeClients(
     },
     savedPaymentMethodsRemoved: savedRemoved,
     retainerMerged,
+    autoChargeTurnedOff: keep.autoChargeEnabled && fields.autoChargeEnabled === false,
   };
 }

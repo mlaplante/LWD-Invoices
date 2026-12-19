@@ -36,6 +36,10 @@ function client(overrides: Partial<MergeClientRow> = {}): MergeClientRow {
     notes: null,
     stripeCustomerId: null,
     creditBalance: D(0),
+    autoChargeEnabled: false,
+    portalPassphraseHash: null,
+    emailBouncedAt: null,
+    emailComplainedAt: null,
     ...overrides,
   };
 }
@@ -99,6 +103,39 @@ describe("planMergedClientFields", () => {
   });
 });
 
+describe("merge safety rules", () => {
+  it("turns auto-charge off when the two records disagree, and leaves it alone when they agree", () => {
+    expect(planMergedClientFields(client({ autoChargeEnabled: true }), client({ id: "dup" })).autoChargeEnabled).toBe(false);
+    expect(planMergedClientFields(client(), client({ id: "dup", autoChargeEnabled: true })).autoChargeEnabled).toBe(false);
+    expect(
+      planMergedClientFields(client({ autoChargeEnabled: true }), client({ id: "dup", autoChargeEnabled: true })).autoChargeEnabled,
+    ).toBeUndefined();
+  });
+
+  it("carries the duplicate's passphrase over only when the kept client has none", () => {
+    expect(planMergedClientFields(client(), client({ id: "dup", portalPassphraseHash: "$2a$12$dup" })).portalPassphraseHash).toBe(
+      "$2a$12$dup",
+    );
+    expect(
+      planMergedClientFields(client({ portalPassphraseHash: "$2a$12$keep" }), client({ id: "dup", portalPassphraseHash: "$2a$12$dup" }))
+        .portalPassphraseHash,
+    ).toBeUndefined();
+  });
+
+  it("doesn't CC a bounced or complained address, and carries suppression with a copied primary email", () => {
+    const bounced = new Date("2026-11-01T00:00:00Z");
+    const cc = planMergedClientFields(
+      client({ email: "keep@x.test" }),
+      client({ id: "dup", email: "dup@x.test", emailBouncedAt: bounced }),
+    );
+    expect(cc.ccEmails).not.toContain("dup@x.test");
+
+    const primary = planMergedClientFields(client(), client({ id: "dup", email: "dup@x.test", emailComplainedAt: bounced }));
+    expect(primary.email).toBe("dup@x.test");
+    expect(primary.emailComplainedAt).toEqual(bounced);
+  });
+});
+
 describe("savedMethodsCanMove", () => {
   it("only when both clients end up on the same Stripe customer", () => {
     expect(savedMethodsCanMove({ stripeCustomerId: null }, { stripeCustomerId: "cus_b" })).toBe(true);
@@ -119,7 +156,9 @@ function makeTx() {
     clientCheckIn: { updateMany: count(0) },
     dispute: { updateMany: count(0) },
     inboundEmail: { updateMany: count(2) },
-    savedPaymentMethod: { updateMany: count(1), deleteMany: count(1) },
+    savedPaymentMethod: { updateMany: count(1), deleteMany: count(1), count: vi.fn().mockResolvedValue(0) },
+    $queryRaw: vi.fn().mockResolvedValue([]),
+    comment: { updateMany: count(0) },
     retainer: { findFirst: vi.fn().mockResolvedValue(null), update: vi.fn(), delete: vi.fn() },
     retainerTransaction: { updateMany: count(0) },
     clientEmailPreference: { findMany: vi.fn().mockResolvedValue([]), update: vi.fn(), delete: vi.fn() },
@@ -163,6 +202,10 @@ describe("mergeClients", () => {
       });
     }
     expect(tx.clientPortalSession.deleteMany).toHaveBeenCalledWith({ where: { clientId: "dup" } });
+    expect(tx.comment.updateMany).toHaveBeenCalledWith({
+      where: { authorClientId: "dup", organizationId: "org_a" },
+      data: { authorClientId: "keep" },
+    });
     expect(tx.client.update).toHaveBeenCalledWith(
       expect.objectContaining({
         where: { id: "keep", organizationId: "org_a" },
@@ -171,6 +214,31 @@ describe("mergeClients", () => {
     );
     expect(tx.client.delete).toHaveBeenCalledWith({ where: { id: "dup", organizationId: "org_a" } });
     expect(res.moved).toMatchObject({ invoices: 3, projects: 1, inboundEmails: 2, savedPaymentMethods: 1 });
+  });
+
+  it("locks both client rows before changing anything", async () => {
+    await mergeClients(tx as never, { organizationId: "org_a", keepClientId: "keep", mergeClientId: "dup" });
+    expect(tx.$queryRaw).toHaveBeenCalledTimes(1);
+    const sql = (tx.$queryRaw.mock.calls[0][0] as TemplateStringsArray).join("?");
+    expect(sql).toContain("FOR UPDATE");
+    expect(tx.$queryRaw.mock.invocationCallOrder[0]).toBeLessThan(tx.invoice.updateMany.mock.invocationCallOrder[0]);
+  });
+
+  it("moved cards don't become the default when the kept client already has one", async () => {
+    tx.savedPaymentMethod.count.mockResolvedValue(1);
+    await mergeClients(tx as never, { organizationId: "org_a", keepClientId: "keep", mergeClientId: "dup" });
+    expect(tx.savedPaymentMethod.updateMany).toHaveBeenCalledWith({
+      where: { clientId: "dup", organizationId: "org_a" },
+      data: { clientId: "keep", isDefault: false },
+    });
+  });
+
+  it("ends the kept client's portal sessions when it gains the duplicate's passphrase", async () => {
+    tx.client.findFirst.mockImplementation(async ({ where }: { where: { id: string } }) =>
+      where.id === "keep" ? client({ id: "keep" }) : client({ id: "dup", portalPassphraseHash: "$2a$12$dup" }),
+    );
+    await mergeClients(tx as never, { organizationId: "org_a", keepClientId: "keep", mergeClientId: "dup" });
+    expect(tx.clientPortalSession.deleteMany).toHaveBeenCalledWith({ where: { clientId: "keep" } });
   });
 
   it("drops saved methods that belong to a different Stripe customer", async () => {

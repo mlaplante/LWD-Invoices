@@ -82,7 +82,7 @@ describe("createGuardedLookup", () => {
   it("errors instead of connecting to a private address", async () => {
     const out = await run(resolverFor(["10.0.0.7"]), false);
     expect(out.err).toBeInstanceOf(Error);
-    expect(out.err?.message).toMatch(/private or reserved/);
+    expect(out.err?.message).toMatch(/public address/);
   });
 });
 
@@ -104,6 +104,6 @@ describe("postWebhook", () => {
     });
     expect(res.ok).toBe(false);
     expect(res.status).toBeNull();
-    expect(res.error).toMatch(/private or reserved/);
+    expect(res.error).toMatch(/public address/);
   });
 });

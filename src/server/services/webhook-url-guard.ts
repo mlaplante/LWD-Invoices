@@ -66,6 +66,7 @@ for (const [net, prefix] of [
   ["100::", 64], // discard
   ["2001::", 23], // IETF protocol assignments (Teredo, ORCHID, ...)
   ["2001:db8::", 32], // documentation
+  ["3fff::", 20], // documentation (RFC 9637)
   ["fc00::", 7], // unique local
   ["fe80::", 10], // link-local
   ["fec0::", 10], // site-local (deprecated)
@@ -115,13 +116,21 @@ export function isPublicIp(address: string): boolean {
   // embedded IPv4 address, which is what the packet really reaches.
   const isMapped = groups.slice(0, 5).every((g) => g === 0) && groups[5] === 0xffff;
   const isNat64 = groups[0] === 0x64 && groups[1] === 0xff9b && groups.slice(2, 6).every((g) => g === 0);
-  if (isMapped || isNat64) {
+  // Local-use NAT64 (64:ff9b:1::/48, RFC 8215) and SIIT (::ffff:0:a.b.c.d)
+  // translate to IPv4 too; judge the embedded address the same way.
+  const isLocalNat64 = groups[0] === 0x64 && groups[1] === 0xff9b && groups[2] === 1;
+  const isSiit = groups.slice(0, 4).every((g) => g === 0) && groups[4] === 0xffff && groups[5] === 0;
+  if (isMapped || isNat64 || isLocalNat64 || isSiit) {
     return isPublicIp(v4FromGroups(groups[6], groups[7]));
   }
   // 6to4 (2002:a.b.c.d::/48) embeds the IPv4 address in groups 1–2.
   if (groups[0] === 0x2002) {
     return isPublicIp(v4FromGroups(groups[1], groups[2]));
   }
+
+  // Only global unicast (2000::/3) is ever public; everything else (SRv6
+  // 5f00::/16, future allocations, ...) is refused rather than enumerated.
+  if (groups[0] < 0x2000 || groups[0] > 0x3fff) return false;
 
   const canonical = groups.map((g) => g.toString(16)).join(":");
   return !blockedV6.check(canonical, "ipv6");
@@ -178,6 +187,9 @@ export type Resolver = (hostname: string) => Promise<ResolvedAddress[]>;
 export const systemResolver: Resolver = (hostname) =>
   dnsLookup(hostname, { all: true, verbatim: true });
 
+export const UNUSABLE_HOST =
+  "This host can't be reached as a public address. Use a public https URL.";
+
 export class BlockedAddressError extends Error {
   constructor(message: string) {
     super(message);
@@ -197,20 +209,19 @@ export async function resolvePublicAddresses(
 ): Promise<ResolvedAddress[]> {
   const host = hostname.replace(/^\[|\]$/g, "");
   if (isIP(host)) {
-    if (!isPublicIp(host)) throw new BlockedAddressError("Address is private or reserved.");
+    if (!isPublicIp(host)) throw new BlockedAddressError(UNUSABLE_HOST);
     return [{ address: host, family: isIP(host) }];
   }
   let addresses: ResolvedAddress[];
   try {
     addresses = await resolver(host);
   } catch {
-    throw new BlockedAddressError("The host name could not be found.");
+    throw new BlockedAddressError(UNUSABLE_HOST);
   }
-  if (addresses.length === 0) {
-    throw new BlockedAddressError("The host name could not be found.");
-  }
-  if (addresses.some((a) => !isPublicIp(a.address))) {
-    throw new BlockedAddressError("The host name points at a private or reserved address.");
+  // One message for "doesn't resolve" and "resolves privately", so the
+  // check can't be used to map which internal host names exist.
+  if (addresses.length === 0 || addresses.some((a) => !isPublicIp(a.address))) {
+    throw new BlockedAddressError(UNUSABLE_HOST);
   }
   return addresses;
 }

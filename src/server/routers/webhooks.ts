@@ -18,6 +18,17 @@ import {
 } from "../services/outbound-webhooks";
 import { MAX_WEBHOOKS_PER_ORG, normalizeWebhookEvents } from "@/lib/webhook-events";
 import type { Prisma } from "@/generated/prisma";
+import { createRateLimiter } from "@/lib/rate-limit";
+
+// Test sends and redeliveries make outbound requests on demand; cap them per
+// org so the buttons can't be used to hammer a URL.
+const manualSendLimiter = createRateLimiter({ limit: 20, windowMs: 60_000 });
+
+function assertManualSendAllowed(orgId: string) {
+  if (manualSendLimiter.isLimited(`webhook-manual:${orgId}`)) {
+    throw new TRPCError({ code: "TOO_MANY_REQUESTS", message: "Too many test sends. Try again in a minute." });
+  }
+}
 
 /**
  * Settings → Webhooks. Owners and admins only: a webhook sends invoice and
@@ -212,6 +223,7 @@ export const webhooksRouter = router({
     if (!webhook.isActive) {
       throw new TRPCError({ code: "BAD_REQUEST", message: "Turn the webhook on to send a test." });
     }
+    assertManualSendAllowed(ctx.orgId);
     const deliveryId = await createTestDelivery(ctx.db, webhook, ctx.userId);
     const { result } = await attemptWebhookDelivery(ctx.db, deliveryId, { finalAttempt: true });
     return {
@@ -266,6 +278,7 @@ export const webhooksRouter = router({
     if (!original.webhook.isActive) {
       throw new TRPCError({ code: "BAD_REQUEST", message: "Turn the webhook on to redeliver." });
     }
+    assertManualSendAllowed(ctx.orgId);
     const copy = await ctx.db.outboundWebhookDelivery.create({
       data: {
         webhookId: original.webhookId,
@@ -276,7 +289,7 @@ export const webhooksRouter = router({
       },
       select: { id: true },
     });
-    await dispatchDeliveries([copy.id]);
+    await dispatchDeliveries([{ id: copy.id, webhookId: original.webhookId }]);
     return { id: copy.id };
   }),
 });

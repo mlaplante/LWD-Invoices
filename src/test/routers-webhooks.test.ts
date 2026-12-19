@@ -155,6 +155,19 @@ describe("webhooks router", () => {
     });
   });
 
+  describe("manual sends", () => {
+    it("rate-limits test sends per org", async () => {
+      const ctx2 = createMockContext({ orgId: "org-rate-limit" });
+      ctx2.db.outboundWebhook.findFirst.mockResolvedValue({ id: "wh_1", organizationId: "org-rate-limit", isActive: true });
+      ctx2.db.outboundWebhookDelivery.create.mockResolvedValue({ id: "del_1" });
+      const caller2 = webhooksRouter.createCaller(ctx2 as never);
+      for (let i = 0; i < 20; i++) {
+        await expect(caller2.sendTest({ id: "wh_1" })).resolves.toMatchObject({ ok: true });
+      }
+      await expect(caller2.sendTest({ id: "wh_1" })).rejects.toMatchObject({ code: "TOO_MANY_REQUESTS" });
+    });
+  });
+
   describe("rollSecret", () => {
     it("returns a new secret and stores only its ciphertext", async () => {
       ctx.db.outboundWebhook.findFirst.mockResolvedValue({ id: "wh_1", url: "https://public.example.com/h" });

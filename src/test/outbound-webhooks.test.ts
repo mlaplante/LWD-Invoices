@@ -13,6 +13,7 @@ import {
   attemptWebhookDelivery,
   emitWebhookEvent,
   fanOutWebhookEvent,
+  pruneOldDeliveries,
   webhookActorIsAuthorized,
 } from "@/server/services/outbound-webhooks";
 import { serializeInvoiceForWebhook, serializeClientForWebhook } from "@/server/services/webhook-payloads";
@@ -193,7 +194,10 @@ describe("fanOutWebhookEvent", () => {
       objectId: "inv_1",
     });
 
-    expect(ids).toEqual(["del_wh_1", "del_wh_3"]);
+    expect(ids).toEqual([
+      { id: "del_wh_1", webhookId: "wh_1" },
+      { id: "del_wh_3", webhookId: "wh_3" },
+    ]);
     // Actor checked once per person, not per webhook.
     expect(db.user.findFirst).toHaveBeenCalledTimes(2);
     // Record loaded scoped to the org.
@@ -205,6 +209,19 @@ describe("fanOutWebhookEvent", () => {
     expect(payloads[0].eventId).toBe(payloads[1].eventId);
     expect(payloads[0].organizationId).toBe("org_a");
     expect(payloads[0].payload).toMatchObject({ name: "payment.received", object: "invoice", object_id: "inv_1" });
+  });
+
+  it("uses the given event id so a retried fan-out can be deduped", async () => {
+    db.outboundWebhook.findMany.mockResolvedValue([{ id: "wh_1", actingUserId: "admin" }]);
+    db.user.findFirst.mockResolvedValue({ memberships: [{ role: "OWNER" }] });
+    db.invoice.findFirst.mockResolvedValue(invoiceRow);
+    await fanOutWebhookEvent(db as never, {
+      organizationId: "org_a",
+      event: "invoice.sent",
+      objectId: "inv_1",
+      eventId: "evt_01JABC",
+    });
+    expect(db.outboundWebhookDelivery.create.mock.calls[0][0].data.eventId).toBe("evt_01JABC");
   });
 
   it("sends nothing when the record isn't in the org", async () => {
@@ -237,6 +254,18 @@ describe("fanOutWebhookEvent", () => {
     });
     expect(ids).toEqual([]);
     expect(db.outboundWebhook.findMany).not.toHaveBeenCalled();
+  });
+});
+
+describe("pruneOldDeliveries", () => {
+  it("deletes finished deliveries older than 30 days, never pending ones", async () => {
+    const deleteMany = vi.fn().mockResolvedValue({ count: 4 });
+    const now = new Date("2026-12-31T00:00:00Z");
+    const n = await pruneOldDeliveries({ outboundWebhookDelivery: { deleteMany } } as never, now);
+    expect(n).toBe(4);
+    expect(deleteMany).toHaveBeenCalledWith({
+      where: { createdAt: { lt: new Date("2026-12-01T00:00:00Z") }, status: { not: "PENDING" } },
+    });
   });
 });
 

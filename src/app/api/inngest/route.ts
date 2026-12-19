@@ -23,9 +23,9 @@ import { processEstimatedTaxReminders } from "@/inngest/functions/estimated-tax-
 import { processYearEndExport } from "@/inngest/functions/year-end-export";
 import { triageInboundReply } from "@/inngest/functions/client-reply-triage";
 import { processInstallmentAutopay } from "@/inngest/functions/installment-autopay";
-import { fanOutOutboundWebhooks, deliverOutboundWebhook } from "@/inngest/functions/outbound-webhooks";
+import { fanOutOutboundWebhooks, deliverOutboundWebhook, pruneOutboundWebhookDeliveries } from "@/inngest/functions/outbound-webhooks";
 
 export const { GET, POST, PUT } = serve({
   client: inngest,
-  functions: [processRecurringInvoices, processOverdueInvoices, processPaymentReminders, processRecurringExpenses, processEmailAutomations, handleAutomationEvent, processLateFees, processScheduledReports, processReminderSequences, recalculateInvoiceTotals, processRetentionCheckIns, processProposalNudges, processWeeklyBriefing, processCreditHoldEvaluation, handleAutomationRuleEvent, processAutomationRules, processScheduledInvoiceSends, processDunningRetries, processProjectBudgetAlerts, processForecastSnapshots, processEstimatedTaxReminders, processYearEndExport, triageInboundReply, processInstallmentAutopay, fanOutOutboundWebhooks, deliverOutboundWebhook],
+  functions: [processRecurringInvoices, processOverdueInvoices, processPaymentReminders, processRecurringExpenses, processEmailAutomations, handleAutomationEvent, processLateFees, processScheduledReports, processReminderSequences, recalculateInvoiceTotals, processRetentionCheckIns, processProposalNudges, processWeeklyBriefing, processCreditHoldEvaluation, handleAutomationRuleEvent, processAutomationRules, processScheduledInvoiceSends, processDunningRetries, processProjectBudgetAlerts, processForecastSnapshots, processEstimatedTaxReminders, processYearEndExport, triageInboundReply, processInstallmentAutopay, fanOutOutboundWebhooks, deliverOutboundWebhook, pruneOutboundWebhookDeliveries],
 });

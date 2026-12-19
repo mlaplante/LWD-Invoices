@@ -69,7 +69,7 @@ Full documentation is available at **[mintlify.com/mlaplante/LWD-Invoices](https
 
 ### Business Operations
 - **Clients** — Full client management with contact details, tags, payment history tracking, and CSV import/export
-- **Merge Duplicate Clients** — Owners/admins fold a duplicate client into the one they keep: invoices, projects, retainers, tickets and saved payment methods move in one transaction, credit balances add up, contact details fill gaps, email opt-outs carry over, then the duplicate is deleted
+- **Merge Duplicate Clients** — Owners/admins fold a duplicate client into the one they keep: invoices, projects, retainers, tickets and saved payment methods move in one transaction, credit balances add up, contact details fill gaps, email opt-outs and bounce suppression carry over, a passphrase on either record keeps protecting the portal, auto-charge stays on only if both records had it, then the duplicate is deleted
 - **Client Email Preferences** — Per-client opt-outs for non-transactional email (payment reminders, proposal follow-ups, automation emails) with a token-based unsubscribe page linked from every eligible email; transactional mail (invoice sends, receipts) is always delivered
 - **Reliable Payer Badge** — Visual indicator for clients with consistently on-time payments
 - **Expenses** — Categorized expense tracking with suppliers and file attachments

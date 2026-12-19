@@ -7,8 +7,9 @@ import {
   WEBHOOK_EVENT_TRIGGER,
   WEBHOOK_MAX_RETRIES,
   attemptWebhookDelivery,
-  dispatchDeliveries,
+  deliveryEvents,
   fanOutWebhookEvent,
+  pruneOldDeliveries,
   type WebhookEventInput,
 } from "@/server/services/outbound-webhooks";
 
@@ -31,7 +32,7 @@ export const fanOutOutboundWebhooks = inngest.createFunction(
       { event: "invoice/payment.received" },
     ],
   },
-  async ({ event }) => {
+  async ({ event, step }) => {
     let input: WebhookEventInput | null = null;
 
     const lifecycle = INVOICE_LIFECYCLE_EVENTS[event.name];
@@ -57,9 +58,15 @@ export const fanOutOutboundWebhooks = inngest.createFunction(
       input = data;
     }
 
-    const ids = await fanOutWebhookEvent(db, input);
-    await dispatchDeliveries(ids, inngest);
-    return { delivered: ids.length };
+    // Derive the event id from the triggering event so a retried fan-out
+    // reuses it: receivers dedupe on LWD-Event-Id.
+    const eventId = event.id ? `evt_${event.id.replace(/[^A-Za-z0-9]/g, "")}` : undefined;
+    const fanInput: WebhookEventInput = { ...input, eventId };
+    const refs = await step.run("create-deliveries", () => fanOutWebhookEvent(db, fanInput));
+    if (refs.length > 0) {
+      await step.sendEvent("dispatch-deliveries", deliveryEvents(refs));
+    }
+    return { delivered: refs.length };
   },
 );
 
@@ -72,6 +79,9 @@ export const deliverOutboundWebhook = inngest.createFunction(
     id: "outbound-webhooks-deliver",
     name: "Outbound Webhooks: Deliver",
     retries: WEBHOOK_MAX_RETRIES,
+    // At most a few requests at a time to any one endpoint, so a bulk send
+    // doesn't hit a receiver with hundreds of parallel posts.
+    concurrency: { key: "event.data.webhookId", limit: 3 },
     triggers: [{ event: WEBHOOK_DELIVER_TRIGGER }],
   },
   async ({ event, attempt }) => {
@@ -85,5 +95,18 @@ export const deliverOutboundWebhook = inngest.createFunction(
       throw new Error(`Webhook delivery ${deliveryId} failed: ${result?.error ?? "unknown"}`);
     }
     return { status: result?.ok ? "succeeded" : "finished" };
+  },
+);
+
+/** Daily: delete finished deliveries older than the retention window. */
+export const pruneOutboundWebhookDeliveries = inngest.createFunction(
+  {
+    id: "outbound-webhooks-prune",
+    name: "Outbound Webhooks: Prune Delivery Log",
+    triggers: [{ cron: "30 3 * * *" }], // daily 03:30 UTC
+  },
+  async () => {
+    const deleted = await pruneOldDeliveries(db);
+    return { deleted };
   },
 );

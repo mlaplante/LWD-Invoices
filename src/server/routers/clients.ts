@@ -625,7 +625,13 @@ export const clientsRouter = router({
       if (input.keepId === input.mergeId) {
         throw new TRPCError({ code: "BAD_REQUEST", message: "Pick two different clients." });
       }
-      const select = { id: true, name: true, stripeCustomerId: true } as const;
+      const select = {
+        id: true,
+        name: true,
+        stripeCustomerId: true,
+        autoChargeEnabled: true,
+        portalPassphraseHash: true,
+      } as const;
       const [keep, merge] = await Promise.all([
         getForOrg(ctx.db.client, input.keepId, ctx.orgId, { select, entityName: "Client" }),
         getForOrg(ctx.db.client, input.mergeId, ctx.orgId, { select, entityName: "Client" }),
@@ -646,6 +652,10 @@ export const clientsRouter = router({
         hasRetainer: retainer !== null,
         savedPaymentMethods,
         savedPaymentMethodsWillBeRemoved: canMoveCards ? 0 : savedPaymentMethods,
+        // Only booleans leave the server: never the hashes themselves.
+        autoChargeWillTurnOff: keep.autoChargeEnabled !== merge.autoChargeEnabled,
+        passphraseWillCarryOver: !keep.portalPassphraseHash && !!merge.portalPassphraseHash,
+        keepHasPassphrase: !!keep.portalPassphraseHash,
       };
     }),
 
