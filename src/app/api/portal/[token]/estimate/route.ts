@@ -9,7 +9,13 @@ export async function POST(
   { params }: { params: Promise<{ token: string }> },
 ) {
   const { token } = await params;
-  const body = (await req.json()) as { action: "accept" | "decline" };
+  // Only an explicit accept/decline may change the estimate. Before this
+  // check, any other body (or a missing action) fell through to REJECTED.
+  const body = (await req.json().catch(() => null)) as { action?: unknown } | null;
+  const action = body?.action;
+  if (action !== "accept" && action !== "decline") {
+    return NextResponse.json({ error: "action must be accept or decline" }, { status: 400 });
+  }
 
   const invoice = await db.invoice.findUnique({
     where: { portalToken: token },
@@ -40,7 +46,7 @@ export async function POST(
     return NextResponse.json({ error: "Estimate already finalised" }, { status: 409 });
   }
 
-  const newStatus = body.action === "accept" ? "ACCEPTED" : "REJECTED";
+  const newStatus = action === "accept" ? "ACCEPTED" : "REJECTED";
   await db.invoice.update({ where: { id: invoice.id }, data: { status: newStatus } });
 
   await notifyOrgAdmins(invoice.organizationId, {

@@ -54,6 +54,28 @@ describe("Portal estimate route", () => {
     expect(res.status).toBe(404);
   });
 
+  it("returns 400 and leaves the estimate alone for an unknown action", async () => {
+    vi.mocked(db.invoice.findUnique).mockResolvedValue(BASE_INVOICE as any);
+    const req = new Request("http://localhost/api/portal/tok1/estimate", {
+      method: "POST",
+      body: JSON.stringify({ action: "maybe" }),
+      headers: { "content-type": "application/json" },
+    });
+    const res = await POST(req as any, PARAMS);
+    expect(res.status).toBe(400);
+    expect(vi.mocked(db.invoice.update)).not.toHaveBeenCalled();
+  });
+
+  it("returns 400 for a body that is not JSON", async () => {
+    const req = new Request("http://localhost/api/portal/tok1/estimate", {
+      method: "POST",
+      body: "not json",
+    });
+    const res = await POST(req as any, PARAMS);
+    expect(res.status).toBe(400);
+    expect(vi.mocked(db.invoice.update)).not.toHaveBeenCalled();
+  });
+
   it("returns 409 when estimate is already decided", async () => {
     vi.mocked(db.invoice.findUnique).mockResolvedValue({ ...BASE_INVOICE, status: "ACCEPTED" } as any);
     const res = await POST(makeReq("accept") as any, PARAMS);
