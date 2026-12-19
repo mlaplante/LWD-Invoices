@@ -266,6 +266,11 @@ export async function createMultiInvoiceCheckout(opts: {
         { idempotencyKey: `multi-invoice-customer-${record.id}` },
       );
       customer = created.id;
+      // Keep it, so repeated checkouts reuse one Stripe customer.
+      await db.client.updateMany({
+        where: { id: clientId, organizationId, stripeCustomerId: null },
+        data: { stripeCustomerId: customer },
+      });
     }
 
     const metadata = {

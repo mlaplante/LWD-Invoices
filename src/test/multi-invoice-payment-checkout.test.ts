@@ -51,6 +51,7 @@ function makeDb(rows: ReturnType<typeof invoiceRow>[], priors: unknown[] = []) {
   return {
     client: {
       findFirst: vi.fn().mockResolvedValue({ id: "client-1", email: "c@example.com", name: "Client", stripeCustomerId: "cus_1" }),
+      updateMany: vi.fn().mockResolvedValue({ count: 1 }),
     },
     invoice: { findMany: vi.fn().mockResolvedValue(rows) },
     gatewaySetting: {
@@ -184,6 +185,18 @@ describe("createMultiInvoiceCheckout", () => {
   it("refuses while a bank payment for these invoices is clearing", async () => {
     const db = makeDb([invoiceRow("a"), invoiceRow("b")], [{ id: "mip-old", status: "PROCESSING", stripeSessionId: "cs_old" }]);
     expect(await errorCode(start(db, stripe))).toBe("PAYMENT_IN_PROGRESS");
+  });
+
+  it("creates a Stripe customer once and keeps it on the client", async () => {
+    const db = makeDb([invoiceRow("a"), invoiceRow("b")]);
+    db.client.findFirst.mockResolvedValue({ id: "client-1", email: "c@example.com", name: "Client", stripeCustomerId: null });
+    await start(db, stripe);
+    expect(stripe.customers.create).toHaveBeenCalledTimes(1);
+    expect(db.client.updateMany).toHaveBeenCalledWith({
+      where: { id: "client-1", organizationId: "org-1", stripeCustomerId: null },
+      data: { stripeCustomerId: "cus_new" },
+    });
+    expect(stripe.checkout.sessions.create.mock.calls[0][0].customer).toBe("cus_new");
   });
 
   it("refuses when Stripe isn't set up", async () => {

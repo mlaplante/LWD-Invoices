@@ -119,6 +119,12 @@ describe("pickRefundPayment", () => {
     expect(pickRefundPayment([a, b], { metadata: { paymentId: "pay-b" } })).toBe(b);
   });
 
+  it("treats a multi-invoice charge as shared even with one payment row", () => {
+    const only = { id: "pay-a", multiInvoicePaymentId: "mip-1" };
+    expect(pickRefundPayment([only], { metadata: {} })).toBeNull();
+    expect(pickRefundPayment([only], { metadata: { paymentId: "pay-a" } })).toBe(only);
+  });
+
   it("doesn't guess for a dashboard refund on a shared charge", () => {
     expect(pickRefundPayment([a, b], { metadata: {} })).toBeNull();
     expect(pickRefundPayment([a, b], { metadata: { paymentId: "pay-other" } })).toBeNull();

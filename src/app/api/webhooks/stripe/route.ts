@@ -492,7 +492,45 @@ export async function POST(req: NextRequest) {
 
     // Idempotency: skip if fully paid AND no specific installment targeted
     if (invoice.status === InvoiceStatus.PAID && !partialPaymentId) {
-      return webhookJson({ received: true });
+      const capturedId = (session.payment_intent as string | undefined) ?? session.id;
+      const recorded = await db.payment.findFirst({
+        where: { transactionId: capturedId, invoiceId, organizationId: orgId },
+        select: { id: true },
+      });
+      if (recorded || session.payment_status !== "paid") {
+        return webhookJson({ received: true });
+      }
+      // Paid by another route (e.g. a multi-invoice portal checkout) while
+      // this session was open: Stripe has the money and nothing records it.
+      // Book it on the invoice so it can be refunded from the app; the
+      // (organizationId, transactionId) key makes a retry a no-op.
+      try {
+        await db.payment.create({
+          data: {
+            amount: (session.amount_total ?? 0) / 100,
+            method: "stripe",
+            transactionId: capturedId,
+            invoiceId,
+            organizationId: orgId,
+            notes: "Overpayment: the invoice was already paid when this checkout completed",
+          },
+        });
+      } catch (err) {
+        if ((err as { code?: string })?.code !== "P2002") throw err;
+        return ackProcessed(event.id);
+      }
+      try {
+        const { notifyOrgAdmins } = await import("@/server/services/notifications");
+        await notifyOrgAdmins(orgId, {
+          type: "INVOICE_PAID",
+          title: `Invoice #${invoice.number} was paid twice`,
+          body: `A ${((session.amount_total ?? 0) / 100).toFixed(2)} card or bank payment landed after the invoice was already paid. It's recorded on the invoice as an overpayment; refund it or apply it as credit.`,
+          link: `/invoices/${invoiceId}`,
+        });
+      } catch (err) {
+        console.error("[stripe-webhook] overpayment notify failed:", err);
+      }
+      return ackProcessed(event.id);
     }
 
     const amountTotal = session.amount_total ?? 0;
@@ -926,7 +964,7 @@ async function handleMultiInvoiceCheckout(
     await notify({
       type: "INVOICE_PAID",
       title: "A client-portal payment was more than was owed",
-      body: `A client paid ${(outcome.chargedCents / 100).toFixed(2)} for ${outcome.invoices.length} invoices, but ${(outcome.excessCents / 100).toFixed(2)} of it no longer applied to them (an invoice was paid or changed while the client was checking out). That amount was added to the client's credit balance. Refund it in Stripe if the client prefers.`,
+      body: `A client paid ${(outcome.chargedCents / 100).toFixed(2)} for ${outcome.invoices.length} invoices, but ${(outcome.excessCents / 100).toFixed(2)} of it no longer applied to them (an invoice was paid or changed while the client was checking out). That amount was added to the client's credit balance. If you refund it in Stripe instead, lower the client's credit balance by the same amount.`,
       link: `/clients/${outcome.clientId}`,
     });
   }

@@ -254,7 +254,7 @@ export async function reconcileChargeRefunds(
   const payments = paymentIntentId
     ? await db.payment.findMany({
         where: { transactionId: paymentIntentId, organizationId: orgId },
-        select: { id: true, invoiceId: true },
+        select: { id: true, invoiceId: true, multiInvoicePaymentId: true },
       })
     : [];
   if (payments.length === 0) return { reconciled: 0 };
@@ -296,11 +296,15 @@ export async function reconcileChargeRefunds(
  * one row, so it's that one. On a shared charge only a refund issued from the
  * app (which stamps metadata.paymentId) can be attributed.
  */
-export function pickRefundPayment<T extends { id: string }>(
+export function pickRefundPayment<T extends { id: string; multiInvoicePaymentId?: string | null }>(
   payments: T[],
   refund: { metadata?: Stripe.Metadata | null },
 ): T | null {
-  if (payments.length === 1) return payments[0];
+  // A multi-invoice charge is shared even when only one of its invoices got a
+  // payment row (the rest went to client credit), so it never falls back to
+  // "the only row".
+  const shared = payments.some((p) => p.multiInvoicePaymentId);
+  if (payments.length === 1 && !shared) return payments[0];
   const tagged = refund.metadata?.paymentId;
   return (tagged && payments.find((p) => p.id === tagged)) || null;
 }
@@ -320,9 +324,9 @@ export async function unattributedSharedRefund(
   if (!paymentIntentId) return null;
   const payments = await db.payment.findMany({
     where: { transactionId: paymentIntentId, organizationId: orgId },
-    select: { id: true, invoiceId: true },
+    select: { id: true, invoiceId: true, multiInvoicePaymentId: true },
   });
-  if (payments.length < 2) return null;
+  if (!payments.some((p) => p.multiInvoicePaymentId)) return null;
   const agg = await db.refund.aggregate({
     where: {
       paymentId: { in: payments.map((p) => p.id) },

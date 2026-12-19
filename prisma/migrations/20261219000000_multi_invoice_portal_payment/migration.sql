@@ -86,3 +86,13 @@ ALTER TABLE "MultiInvoicePaymentAllocation" ADD CONSTRAINT "MultiInvoicePaymentA
 -- AddForeignKey
 ALTER TABLE "MultiInvoicePaymentAllocation" ADD CONSTRAINT "MultiInvoicePaymentAllocation_invoiceId_fkey" FOREIGN KEY ("invoiceId") REFERENCES "Invoice"("id") ON DELETE CASCADE ON UPDATE CASCADE;
 
+
+-- Partial unique index (raw SQL only; Prisma can't declare it). Outside
+-- multi-invoice checkouts a PaymentIntent still belongs to exactly one
+-- payment row, as before this migration, so a manually entered transaction
+-- id can't collide with a Stripe one and make a charge look shared. It can't
+-- fail on existing rows: the old (organizationId, transactionId) key already
+-- held for all of them.
+CREATE UNIQUE INDEX "Payment_organizationId_transactionId_single_key"
+  ON "Payment" ("organizationId", "transactionId")
+  WHERE "multiInvoicePaymentId" IS NULL;

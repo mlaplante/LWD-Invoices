@@ -52,6 +52,13 @@ function paymentIntentIdOf(session: Stripe.Checkout.Session): string | null {
 
 const OPEN_STATUSES = [MultiInvoicePaymentStatus.PENDING, MultiInvoicePaymentStatus.PROCESSING];
 
+const SETTLEABLE_STATUSES: string[] = [
+  InvoiceStatus.SENT,
+  InvoiceStatus.PARTIALLY_PAID,
+  InvoiceStatus.OVERDUE,
+  InvoiceStatus.PAID,
+];
+
 /**
  * Apply one checkout.session.* event to its MultiInvoicePayment. Pure
  * database work; the webhook route does emails, notifications and Stripe
@@ -154,12 +161,26 @@ export async function applyMultiInvoiceCheckoutEvent(
 
     const settled: MultiInvoiceSettledInvoice[] = [];
     // An allocation whose invoice was deleted is gone with it (cascade); its
-    // share is the difference between the stored base and what's left.
-    const allocatedCents = record.allocations.reduce((s, a) => s + toCents(Number(a.amount)), 0);
-    let excessCents = Math.max(0, toCents(Number(record.baseAmount)) - allocatedCents);
+    // share and surcharge are the difference between the stored totals and
+    // what's left.
+    const allocatedCents = record.allocations.reduce(
+      (s, a) => s + toCents(Number(a.amount)) + toCents(Number(a.surchargeAmount)),
+      0,
+    );
+    let excessCents = Math.max(0, toCents(Number(record.totalAmount)) - allocatedCents);
 
-    // Stable order so two settlements touching the same invoices lock alike.
-    const allocations = [...record.allocations].sort((a, b) => a.invoiceId.localeCompare(b.invoiceId));
+    // Lock the invoices in a stable order before reading their balances, so a
+    // second settlement (an overlapping checkout paid at the same moment)
+    // waits and then sees this one's payments instead of the same balance.
+    const allocations = [...record.allocations].sort((a, b) =>
+      a.invoiceId < b.invoiceId ? -1 : a.invoiceId > b.invoiceId ? 1 : 0,
+    );
+    if (allocations.length > 0) {
+      await tx.$queryRaw`SELECT "id" FROM "Invoice" WHERE "id" IN (${Prisma.join(
+        allocations.map((a) => a.invoiceId),
+      )}) ORDER BY "id" FOR UPDATE`;
+    }
+
     for (const alloc of allocations) {
       const inv = await tx.invoice.findFirst({
         where: { id: alloc.invoiceId, organizationId: orgId },
@@ -168,6 +189,8 @@ export async function applyMultiInvoiceCheckoutEvent(
           number: true,
           type: true,
           status: true,
+          clientId: true,
+          currency: { select: { code: true } },
           total: true,
           creditApplied: true,
           retainerApplied: true,
@@ -180,7 +203,15 @@ export async function applyMultiInvoiceCheckoutEvent(
       });
       const shareCents = toCents(Number(alloc.amount));
       const surchargeCents = toCents(Number(alloc.surchargeAmount));
-      if (!inv) {
+      // Book only on an invoice that is still this client's, in the priced
+      // currency, and still a bill (paid counts: it just owes nothing now).
+      // Anything else keeps the money as client credit for a person to sort.
+      if (
+        !inv ||
+        inv.clientId !== record.clientId ||
+        inv.currency.code.toUpperCase() !== record.currencyCode.toUpperCase() ||
+        !SETTLEABLE_STATUSES.includes(inv.status)
+      ) {
         excessCents += shareCents + surchargeCents;
         continue;
       }

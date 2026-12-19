@@ -5,7 +5,7 @@ vi.mock("@/server/db", () => ({
     gatewaySetting: { findUnique: vi.fn() },
     invoice: { findUnique: vi.fn(), findFirst: vi.fn(), findMany: vi.fn().mockResolvedValue([]), update: vi.fn() },
     client: { update: vi.fn().mockResolvedValue({}) },
-    payment: { findFirst: vi.fn(), findMany: vi.fn().mockResolvedValue([]) },
+    payment: { findFirst: vi.fn(), findMany: vi.fn().mockResolvedValue([]), create: vi.fn().mockResolvedValue({}) },
     refund: { aggregate: vi.fn(), upsert: vi.fn() },
     auditLog: { create: vi.fn().mockResolvedValue({}) },
     webhookDelivery: {
@@ -123,13 +123,59 @@ describe("Stripe webhook — multi-invoice checkouts", () => {
     expect(db.webhookDelivery.create).not.toHaveBeenCalled();
   });
 
+  it("records a single-invoice payment that lands after the invoice was already paid", async () => {
+    vi.mocked(constructStripeEvent).mockReturnValue(
+      event("checkout.session.completed", {
+        id: "cs_single",
+        metadata: { orgId: "org1", invoiceId: "inv-a" },
+        amount_total: 10000,
+        payment_status: "paid",
+        payment_intent: "pi_single",
+      }),
+    );
+    vi.mocked(db.invoice.findUnique).mockResolvedValue({
+      id: "inv-a",
+      number: "A",
+      status: "PAID",
+      total: { toNumber: () => 100 },
+      partialPayments: [],
+      payments: [],
+    } as never);
+    vi.mocked(db.payment.findFirst).mockResolvedValue(null);
+
+    const res = await POST(makeReq({ orgId: "org1", invoiceId: "inv-a" }) as never);
+    expect(res.status).toBe(200);
+    expect(db.payment.create).toHaveBeenCalledWith({
+      data: expect.objectContaining({ amount: 100, transactionId: "pi_single", invoiceId: "inv-a" }),
+    });
+    expect(notifyOrgAdmins).toHaveBeenCalledWith("org1", expect.objectContaining({ title: "Invoice #A was paid twice" }));
+  });
+
+  it("does nothing more for an already-recorded single-invoice retry", async () => {
+    vi.mocked(constructStripeEvent).mockReturnValue(
+      event("checkout.session.completed", {
+        id: "cs_single",
+        metadata: { orgId: "org1", invoiceId: "inv-a" },
+        amount_total: 10000,
+        payment_status: "paid",
+        payment_intent: "pi_single",
+      }),
+    );
+    vi.mocked(db.invoice.findUnique).mockResolvedValue({
+      id: "inv-a", number: "A", status: "PAID", total: { toNumber: () => 100 }, partialPayments: [], payments: [],
+    } as never);
+    vi.mocked(db.payment.findFirst).mockResolvedValue({ id: "pay-1" } as never);
+    await POST(makeReq({ orgId: "org1", invoiceId: "inv-a" }) as never);
+    expect(db.payment.create).not.toHaveBeenCalled();
+  });
+
   it("flips every invoice on a fully refunded shared charge back to SENT", async () => {
     vi.mocked(constructStripeEvent).mockReturnValue(
       event("charge.refunded", { id: "ch_1", payment_intent: "pi_1", amount: 15000, amount_refunded: 15000, currency: "usd", metadata: { orgId: "org1" } }),
     );
     vi.mocked(db.payment.findMany).mockResolvedValue([
-      { id: "pay-a", invoiceId: "inv-a", invoice: { number: "A", status: "PAID" } },
-      { id: "pay-b", invoiceId: "inv-b", invoice: { number: "B", status: "PAID" } },
+      { id: "pay-a", invoiceId: "inv-a", multiInvoicePaymentId: "mip-1", invoice: { number: "A", status: "PAID" } },
+      { id: "pay-b", invoiceId: "inv-b", multiInvoicePaymentId: "mip-1", invoice: { number: "B", status: "PAID" } },
     ] as never);
     vi.mocked(db.refund.aggregate).mockResolvedValue({ _sum: { amount: null } } as never);
 

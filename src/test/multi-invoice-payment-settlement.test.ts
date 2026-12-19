@@ -7,6 +7,8 @@ const d = (n: number | string) => new Decimal(String(n));
 
 type Inv = {
   id: string;
+  clientId: string;
+  currency: { code: string };
   number: string;
   type: string;
   status: string;
@@ -23,6 +25,8 @@ type Inv = {
 function makeInvoice(o: Partial<Inv> & { id: string }): Inv {
   return {
     number: o.id.toUpperCase(),
+    clientId: "client-1",
+    currency: { code: "USD" },
     type: "SIMPLE",
     status: "SENT",
     total: d(100),
@@ -44,6 +48,7 @@ function makeDb(opts: {
 }) {
   const invoices = new Map(opts.invoices.map((i) => [i.id, i]));
   const tx = {
+    $queryRaw: vi.fn().mockResolvedValue([]),
     multiInvoicePayment: { updateMany: vi.fn().mockResolvedValue({ count: opts.claimCount ?? 1 }) },
     invoice: {
       findFirst: vi.fn(async ({ where }: { where: { id: string; organizationId: string } }) =>
@@ -227,6 +232,36 @@ describe("applyMultiInvoiceCheckoutEvent", () => {
     });
   });
 
+  it("locks the invoices in id order before reading balances", async () => {
+    const { db, tx } = makeDb({ record: record(), invoices });
+    await run(db, "checkout.session.completed");
+    const [strings, ...values] = tx.$queryRaw.mock.calls[0];
+    expect(strings.join("?")).toContain("FOR UPDATE");
+    expect(JSON.stringify(values)).toContain("inv-a");
+    expect(tx.$queryRaw.mock.invocationCallOrder[0]).toBeLessThan(tx.invoice.findFirst.mock.invocationCallOrder[0]);
+  });
+
+  it("doesn't book on an invoice that moved to another client or currency", async () => {
+    invoices[0] = makeInvoice({ id: "inv-a", clientId: "client-2" });
+    invoices[1] = makeInvoice({ id: "inv-b", total: d(50), currency: { code: "EUR" } });
+    const { db, tx } = makeDb({ record: record(), invoices });
+    const out = await run(db, "checkout.session.completed");
+    expect(out).toMatchObject({ kind: "settled", excessCents: 15450 });
+    expect(tx.payment.create).not.toHaveBeenCalled();
+    expect(tx.client.update).toHaveBeenCalledWith({
+      where: { id: "client-1" },
+      data: { creditBalance: { increment: 154.5 } },
+    });
+  });
+
+  it("doesn't force a rejected invoice to paid", async () => {
+    invoices[0] = makeInvoice({ id: "inv-a", status: "REJECTED" });
+    const { db, tx } = makeDb({ record: record(), invoices });
+    const out = await run(db, "checkout.session.completed");
+    expect(out).toMatchObject({ kind: "settled", excessCents: 10300 });
+    expect(tx.invoice.update.mock.calls.map((c) => c[0].where.id)).toEqual(["inv-b"]);
+  });
+
   it("credits the share of an invoice deleted since checkout", async () => {
     const { db, tx } = makeDb({
       record: record({
@@ -235,10 +270,10 @@ describe("applyMultiInvoiceCheckoutEvent", () => {
       invoices,
     });
     const out = await run(db, "checkout.session.completed");
-    expect(out).toMatchObject({ kind: "settled", excessCents: 5000 });
+    expect(out).toMatchObject({ kind: "settled", excessCents: 5150 });
     expect(tx.client.update).toHaveBeenCalledWith({
       where: { id: "client-1" },
-      data: { creditBalance: { increment: 50 } },
+      data: { creditBalance: { increment: 51.5 } },
     });
   });
 
