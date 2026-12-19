@@ -7,6 +7,7 @@ import { decryptJson } from "../services/encryption";
 import { getStripeClient, createCheckoutSession } from "../services/stripe";
 import { resolvePartialPaymentAmount } from "../services/partial-payments";
 import { resolveEarlyPayOffer } from "../services/early-payment-discount";
+import { cappedInstallmentAmount, invoiceOutstanding } from "../services/invoice-outstanding";
 import type { StripeConfig } from "../services/gateway-config";
 import {
   dashboardSessionCookieName,
@@ -113,9 +114,13 @@ async function getInvoiceByToken(db: typeof import("../db").db, token: string) {
   return invoice;
 }
 
-/** Live early-pay offer for a portal invoice, or null. */
+/**
+ * Live early-pay offer for a portal invoice, or null. The discount is taken
+ * off what is still owed (`outstanding`), not off total less payments.
+ */
 function getInvoiceEarlyPayOffer(
   invoice: Awaited<ReturnType<typeof getInvoiceByToken>>,
+  outstanding: number,
   now = new Date(),
 ) {
   return resolveEarlyPayOffer({
@@ -123,8 +128,8 @@ function getInvoiceEarlyPayOffer(
     days: invoice.earlyPayDiscountDays,
     invoiceDate: invoice.date,
     status: invoice.status,
-    total: invoice.total.toNumber(),
-    paidSoFar: (invoice.payments ?? []).reduce((sum, p) => sum + p.amount.toNumber(), 0),
+    total: outstanding,
+    paidSoFar: 0,
     hasInstallments: (invoice.partialPayments ?? []).some((pp) => !pp.isPaid),
     redeemedAt: invoice.earlyPayDiscountRedeemedAt,
     now,
@@ -320,8 +325,22 @@ export const portalRouter = router({
         throw new TRPCError({ code: "BAD_REQUEST", message: "Invoice is not payable" });
       }
 
-      // Resolve amount override for partial / balance payments
-      let amountOverride: number | undefined;
+      // What the client still owes: total less payments, client credit,
+      // credit notes and retainer drawdowns. Every amount below is derived
+      // from it, so no path charges the bare invoice total. Credit-note
+      // applications are read here rather than in getInvoiceByToken so they
+      // never ride along in the getInvoice response.
+      const creditNotesReceived = await ctx.db.creditNoteApplication.findMany({
+        where: { invoiceId: invoice.id, organizationId: invoice.organizationId },
+        select: { amount: true },
+      });
+      const outstanding = invoiceOutstanding({ ...invoice, creditNotesReceived });
+      if (outstanding <= 0) {
+        throw new TRPCError({ code: "BAD_REQUEST", message: "Invoice already fully paid" });
+      }
+
+      // Default (and payFullBalance): the whole outstanding balance.
+      let amountOverride = outstanding;
       let partialPaymentId: string | undefined;
       let extraMetadata: Record<string, string> | undefined;
 
@@ -330,7 +349,7 @@ export const portalRouter = router({
       // metadata back and books the discount when the session settles.
       const earlyPayOffer = input.partialPaymentId
         ? null
-        : getInvoiceEarlyPayOffer(invoice);
+        : getInvoiceEarlyPayOffer(invoice, outstanding);
       if (earlyPayOffer) {
         amountOverride = earlyPayOffer.discountedBalance;
         extraMetadata = {
@@ -348,19 +367,13 @@ export const portalRouter = router({
         if (partial.isPaid) {
           throw new TRPCError({ code: "BAD_REQUEST", message: "Installment already paid" });
         }
-        amountOverride = resolvePartialPaymentAmount(partial, invoice.total);
-        partialPaymentId = partial.id;
-      } else if (input.payFullBalance && !earlyPayOffer) {
-        const invoiceTotal = invoice.total.toNumber();
-        const paidSoFar = invoice.payments.reduce(
-          (sum, p) => sum + p.amount.toNumber(),
-          0,
+        // Capped at what is still owed, so credit applied after the schedule
+        // was set never makes the installments add up to more than the balance.
+        amountOverride = cappedInstallmentAmount(
+          resolvePartialPaymentAmount(partial, invoice.total),
+          outstanding,
         );
-        const remaining = invoiceTotal - paidSoFar;
-        if (remaining <= 0) {
-          throw new TRPCError({ code: "BAD_REQUEST", message: "Invoice already fully paid" });
-        }
-        amountOverride = remaining;
+        partialPaymentId = partial.id;
       }
 
       const gateway = await ctx.db.gatewaySetting.findUnique({

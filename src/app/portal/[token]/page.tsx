@@ -11,6 +11,11 @@ import { Button } from "@/components/ui/button";
 import { Download, FileText, CheckCircle } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { formatDateLong, formatCurrency } from "@/lib/format";
+import { resolvePartialPaymentAmount } from "@/server/services/partial-payments";
+import {
+  cappedInstallmentAmount,
+  invoiceOutstanding,
+} from "@/server/services/invoice-outstanding";
 import { getPortalBranding } from "@/lib/portal-branding";
 import { PortalShell } from "@/components/portal/PortalShell";
 import { resolveEarlyPayOffer } from "@/server/services/early-payment-discount";
@@ -46,6 +51,8 @@ export default async function PortalInvoicePage({
       },
       payments: { orderBy: { paidAt: "asc" } },
       partialPayments: { orderBy: { sortOrder: "asc" } },
+      // Server-side only: summed into the outstanding balance below.
+      creditNotesReceived: { select: { amount: true } },
       proposalContent: { select: { id: true, fileUrl: true } },
     },
   });
@@ -55,6 +62,24 @@ export default async function PortalInvoicePage({
   const sym = invoice.currency.symbol;
   const symPos = invoice.currency.symbolPosition;
   const f = (n: Parameters<typeof formatCurrency>[0]) => formatCurrency(n, sym, symPos, invoice.currency.code);
+
+  // What the client still owes after payments, client credit, credit notes and
+  // retainer drawdowns. The pay buttons charge exactly this (or an installment
+  // capped at it), so every amount shown below derives from it.
+  const outstanding = invoiceOutstanding(invoice);
+  const creditNotesTotal = invoice.creditNotesReceived.reduce((sum, a) => sum + a.amount.toNumber(), 0);
+  const paymentsTotal = invoice.payments
+    .filter((p) => p.method !== "credit")
+    .reduce((sum, p) => sum + p.amount.toNumber(), 0);
+  const balanceAdjustments = [
+    { label: "Credit Applied", amount: invoice.creditApplied.toNumber() },
+    { label: "Credit Notes Applied", amount: creditNotesTotal },
+    { label: "Retainer Applied", amount: invoice.retainerApplied.toNumber() },
+    { label: "Payments Received", amount: paymentsTotal },
+  ].filter((a) => a.amount > 0);
+  // Show the breakdown only when something other than payments reduces the
+  // balance (the payments table below already covers plain payments).
+  const showBalanceBreakdown = balanceAdjustments.some((a) => a.label !== "Payments Received");
 
   // Load enabled gateways (configJson included so we can build the PayPal URL
   // server-side) and public comments together — both depend only on the invoice.
@@ -83,7 +108,7 @@ export default async function PortalInvoicePage({
     if (g.gatewayType === GatewayType.PAYPAL) {
       try {
         const config = decryptJson<PayPalConfig>(g.configJson);
-        const amount = (invoice.total.toNumber() * (1 + g.surcharge.toNumber() / 100)).toFixed(2);
+        const amount = (outstanding * (1 + g.surcharge.toNumber() / 100)).toFixed(2);
         base.paypalUrl = `https://www.paypal.com/cgi-bin/webscr?cmd=_xclick&business=${encodeURIComponent(config.email)}&amount=${amount}&currency_code=${invoice.currency.code}&item_name=${encodeURIComponent(`Invoice ${invoice.number}`)}`;
       } catch {
         // configJson not set yet — PayPal button won't render
@@ -126,8 +151,8 @@ export default async function PortalInvoicePage({
     days: invoice.earlyPayDiscountDays,
     invoiceDate: invoice.date,
     status: invoice.status,
-    total: invoice.total.toNumber(),
-    paidSoFar: invoice.payments.reduce((sum, p) => sum + p.amount.toNumber(), 0),
+    total: outstanding,
+    paidSoFar: 0,
     hasInstallments: invoice.partialPayments.some((pp) => !pp.isPaid),
     redeemedAt: invoice.earlyPayDiscountRedeemedAt,
     now: new Date(),
@@ -294,19 +319,17 @@ export default async function PortalInvoicePage({
                   <span>Total</span>
                   <span className="font-display">{f(invoice.total)}</span>
                 </div>
-                {Number(invoice.creditApplied) > 0 && (
+                {showBalanceBreakdown && (
                   <>
-                    <div className="flex justify-between text-sm">
-                      <span className="text-muted-foreground">Credit Applied</span>
-                      <span className="text-success-foreground">
-                        -{sym}{Number(invoice.creditApplied).toFixed(2)}
-                      </span>
-                    </div>
+                    {balanceAdjustments.map((a) => (
+                      <div key={a.label} className="flex justify-between text-sm">
+                        <span className="text-muted-foreground">{a.label}</span>
+                        <span className="text-success-foreground">-{f(a.amount)}</span>
+                      </div>
+                    ))}
                     <div className="flex justify-between text-sm font-semibold border-t border-border pt-1.5">
                       <span>Balance Due</span>
-                      <span>
-                        {sym}{(Number(invoice.total) - Number(invoice.creditApplied)).toFixed(2)}
-                      </span>
+                      <span>{f(outstanding)}</span>
                     </div>
                   </>
                 )}
@@ -472,19 +495,20 @@ export default async function PortalInvoicePage({
         )}
 
         {/* Payment buttons */}
-        {isPayable && gateways.length > 0 && (() => {
+        {/* Nothing to pay once credit, credit notes or a retainer cover the
+            balance, even if the invoice hasn't been marked paid yet. */}
+        {isPayable && outstanding > 0 && gateways.length > 0 && (() => {
           const unpaidInstallments = invoice.partialPayments.filter((pp) => !pp.isPaid);
           if (unpaidInstallments.length > 0) {
-            const invoiceTotal = invoice.total.toNumber();
-            const paidSum = invoice.payments.reduce((sum, p) => sum + p.amount.toNumber(), 0);
-            const remaining = invoiceTotal - paidSum;
+            const remaining = outstanding;
 
             return (
               <>
                 {unpaidInstallments.map((pp, i) => {
-                  const installmentAmount = pp.isPercentage
-                    ? invoiceTotal * (pp.amount.toNumber() / 100)
-                    : pp.amount.toNumber();
+                  const installmentAmount = cappedInstallmentAmount(
+                    resolvePartialPaymentAmount(pp, invoice.total),
+                    outstanding,
+                  );
 
                   const ppPaypalUrl = buildPayPalUrl(installmentAmount);
                   const ppGateways = gateways.map((g) =>
@@ -526,7 +550,7 @@ export default async function PortalInvoicePage({
             <PaymentButtons
               token={token}
               gateways={gateways}
-              total={f(invoice.total)}
+              total={f(outstanding)}
               orgName={invoice.organization.name}
               earlyPayTotal={earlyPayOffer ? f(earlyPayOffer.discountedBalance) : undefined}
               earlyPayPercent={earlyPayOffer?.percent}

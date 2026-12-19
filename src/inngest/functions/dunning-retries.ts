@@ -4,6 +4,7 @@ import { notSettlingBankPayment } from "@/server/lib/bank-payment-processing";
 import { sendEmail } from "@/server/services/email-sender";
 import { notifyOrgAdmins } from "@/server/services/notifications";
 import { attemptOffSessionCharge } from "@/server/services/recurring-autopay";
+import { invoiceOutstanding, outstandingInclude } from "@/server/services/invoice-outstanding";
 import { sendPaymentReceiptEmail } from "@/server/services/payment-receipt-email";
 import { nextDunningAction, type DunningAttempt } from "@/server/services/dunning";
 
@@ -54,6 +55,7 @@ export const processDunningRetries = inngest.createFunction(
           },
           client: { select: { name: true, email: true } },
           currency: { select: { symbol: true } },
+          ...outstandingInclude,
         },
       });
 
@@ -80,7 +82,7 @@ export const processDunningRetries = inngest.createFunction(
             await notifyOrgAdmins(org.id, {
               type: "INVOICE_PAID",
               title: `Payment recovered for Invoice #${invoice.number}`,
-              body: `Dunning retry charged ${invoice.currency.symbol}${invoice.total.toFixed(2)} for ${invoice.client.name}.`,
+              body: `Dunning retry charged ${invoice.currency.symbol}${result.amount.toFixed(2)} for ${invoice.client.name}.`,
               link: `/invoices/${invoice.id}`,
             }).catch(() => undefined);
           }
@@ -93,7 +95,9 @@ export const processDunningRetries = inngest.createFunction(
             invoice: {
               id: invoice.id,
               number: invoice.number,
-              total: invoice.total.toFixed(2),
+              // The email's amount is what the client still owes, not the
+              // invoice total, so it matches what the pay link charges.
+              total: invoiceOutstanding(invoice).toFixed(2),
               currencySymbol: invoice.currency.symbol,
               portalToken: invoice.portalToken,
               clientName: invoice.client.name,

@@ -83,6 +83,16 @@ describe("webhook payload allowlists", () => {
     expect(text).not.toContain("org_a");
   });
 
+  it("counts credit notes and retainer drawdowns in the balance, and keeps them out of the payload", () => {
+    const data = serializeInvoiceForWebhook({
+      ...invoiceRow,
+      retainerApplied: { toNumber: () => 100 },
+      creditNotesReceived: [{ amount: { toNumber: () => 50 } }],
+    } as never);
+    expect(data.balanceDue).toBe("500.00");
+    expect(JSON.stringify(data)).not.toContain("creditNotesReceived");
+  });
+
   it("leaves portal, passphrase, Stripe and notes fields out of client data", () => {
     const data = serializeClientForWebhook({
       id: "c_1",

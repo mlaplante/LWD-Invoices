@@ -1,7 +1,7 @@
 import { db } from "@/server/db";
 import { sendEmail } from "./email-sender";
 import { sanitizeCcList } from "./cc-emails";
-import { resolvePartialPaymentAmount } from "./partial-payments";
+import { invoiceOutstanding, outstandingInclude } from "./invoice-outstanding";
 import { formatDate } from "@/lib/format";
 
 /**
@@ -26,7 +26,13 @@ export async function sendPaymentReceiptEmail({
 }) {
   const fullInvoice = await db.invoice.findUnique({
     where: { id: invoiceId },
-    include: { client: true, organization: true, currency: true, partialPayments: true },
+    include: {
+      client: true,
+      organization: true,
+      currency: true,
+      partialPayments: true,
+      ...outstandingInclude,
+    },
   });
 
   if (!fullInvoice?.client.email) return;
@@ -50,12 +56,9 @@ export async function sendPaymentReceiptEmail({
       }
     }
 
-    const totalInvoiceAmount = fullInvoice.total.toNumber();
-    const totalPaid = sortedPayments
-      .filter(pp => pp.isPaid)
-      .reduce((sum, pp) => sum + resolvePartialPaymentAmount(pp, fullInvoice.total), 0);
-
-    const remaining = totalInvoiceAmount - totalPaid;
+    // What the client still owes after every payment, client credit, credit
+    // note and retainer drawdown, rather than total less paid installments.
+    const remaining = invoiceOutstanding(fullInvoice);
     if (remaining > 0.01) {
       remainingBalance = remaining.toFixed(2);
     }

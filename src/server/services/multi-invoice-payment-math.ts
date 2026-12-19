@@ -44,15 +44,14 @@ export function outstandingCents(inv: {
   creditNotesApplied: number;
   retainerApplied: number;
 }): number {
+  // Sum first, round once: older rows store up to 10 decimals (e.g. three
+  // thirds of an invoice), and rounding each one would leave a stray cent owed.
   const paid = inv.payments
     .filter((p) => p.method !== "credit")
-    .reduce((sum, p) => sum + toCents(p.amount), 0);
-  const owed =
-    toCents(inv.total) -
-    paid -
-    toCents(inv.creditApplied) -
-    toCents(inv.creditNotesApplied) -
-    toCents(inv.retainerApplied);
+    .reduce((sum, p) => sum + p.amount, 0);
+  const owed = toCents(
+    inv.total - paid - inv.creditApplied - inv.creditNotesApplied - inv.retainerApplied,
+  );
   return Math.max(0, owed);
 }
 

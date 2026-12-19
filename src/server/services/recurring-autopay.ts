@@ -1,6 +1,12 @@
 import type Stripe from "stripe";
 import type { PrismaClient } from "@/generated/prisma";
 import { db as defaultDb } from "@/server/db";
+import {
+  BASE_AMOUNT_METADATA_KEY,
+  cappedInstallmentAmount,
+  invoiceOutstanding,
+  outstandingInclude,
+} from "@/server/services/invoice-outstanding";
 
 const AUTOPAY_KIND = "AUTOPAY";
 
@@ -9,7 +15,7 @@ type DbClient = PrismaClient;
 type StripeClient = Pick<Stripe, "paymentIntents">;
 
 type AttemptResult =
-  | { status: "SUCCEEDED"; attemptId: string; processorId: string }
+  | { status: "SUCCEEDED"; attemptId: string; processorId: string; amount: number }
   | { status: "FAILED"; attemptId: string; reason: string }
   | { status: "SKIPPED"; reason: string; attemptId?: string };
 
@@ -72,6 +78,7 @@ export async function attemptOffSessionCharge(opts: {
     where: { id: opts.invoiceId },
     include: {
       currency: true,
+      ...outstandingInclude,
       client: {
         select: {
           id: true,
@@ -117,7 +124,16 @@ export async function attemptOffSessionCharge(opts: {
     };
   }
 
-  const amount = opts.installment?.amount ?? invoice.total.toNumber();
+  // Charge what is still owed (total less payments, client credit, credit
+  // notes and retainer drawdowns), never the bare total: a dunning retry after
+  // a partial payment used to charge the whole invoice again. An installment is
+  // capped at the same figure.
+  const outstanding = invoiceOutstanding(invoice);
+  if (outstanding <= 0) return { status: "SKIPPED", reason: "Nothing left to pay" };
+  const amount = opts.installment
+    ? cappedInstallmentAmount(opts.installment.amount, outstanding)
+    : outstanding;
+  const settlesInvoice = outstanding - amount <= 0.005;
   const idempotencyKey = opts.idempotencyKey;
   let attempt: { id: string };
   try {
@@ -214,6 +230,7 @@ export async function attemptOffSessionCharge(opts: {
           source: "off_session",
           ...(opts.installment ? { partialPaymentId: opts.installment.id } : {}),
           ...(opts.metadata ?? {}),
+          [BASE_AMOUNT_METADATA_KEY]: String(Math.round(amount * 100)),
         },
       },
       { idempotencyKey },
@@ -249,7 +266,12 @@ export async function attemptOffSessionCharge(opts: {
         const installments = await tx.partialPayment.findMany({ where: { invoiceId: invoice.id } });
         await tx.invoice.update({
           where: { id: invoice.id },
-          data: { status: installments.every((installment) => installment.isPaid) ? "PAID" : "PARTIALLY_PAID" },
+          data: {
+            status:
+              installments.every((installment) => installment.isPaid) || settlesInvoice
+                ? "PAID"
+                : "PARTIALLY_PAID",
+          },
         });
       } else {
         await tx.invoice.update({
@@ -275,7 +297,7 @@ export async function attemptOffSessionCharge(opts: {
       organizationId: invoice.organizationId,
     }).catch(() => undefined);
 
-    return { status: "SUCCEEDED", attemptId: attempt.id, processorId: paymentIntent.id };
+    return { status: "SUCCEEDED", attemptId: attempt.id, processorId: paymentIntent.id, amount };
   } catch (error) {
     return failAttempt(
       db,

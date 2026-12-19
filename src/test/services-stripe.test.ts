@@ -205,7 +205,33 @@ describe("Stripe Service", () => {
         orgId: "org_456",
         portalToken: "portal_token_456",
         clientId: "client_456",
+        // Base amount (before surcharge) in cents, for the webhook's split.
+        baseAmountCents: "25000",
       });
+      expect(callArgs.payment_intent_data.metadata.baseAmountCents).toBe("25000");
+    });
+
+    it("records the base amount, not the surcharged charge, and server metadata can't override it", async () => {
+      mockStripeInstance.checkout.sessions.create.mockResolvedValue({ id: "cs_x", url: "https://x" });
+      await createCheckoutSession({
+        stripeClient: mockStripeInstance,
+        invoice: {
+          id: "inv_1",
+          number: "1",
+          total: { toNumber: () => 1000 } as any,
+          currency: { code: "USD" },
+          portalToken: "t",
+          organizationId: "o",
+          clientId: "c",
+        },
+        surcharge: 3,
+        amountOverride: 412.5,
+        appUrl: "https://app.example.com",
+        extraMetadata: { baseAmountCents: "1" },
+      });
+      const args = mockStripeInstance.checkout.sessions.create.mock.calls[0][0];
+      expect(args.line_items[0].price_data.unit_amount).toBe(42488);
+      expect(args.metadata.baseAmountCents).toBe("41250");
     });
 
     it("calculates amount correctly with surcharge", async () => {

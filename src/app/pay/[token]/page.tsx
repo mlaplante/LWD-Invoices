@@ -1,5 +1,11 @@
 import { db } from "@/server/db";
 import { resolveEarlyPayOffer } from "@/server/services/early-payment-discount";
+import { resolvePartialPaymentAmount } from "@/server/services/partial-payments";
+import {
+  cappedInstallmentAmount,
+  invoiceOutstanding,
+  outstandingInclude,
+} from "@/server/services/invoice-outstanding";
 import Image from "next/image";
 import { isOptimizableLogoUrl } from "@/lib/logo-url";
 import { notFound } from "next/navigation";
@@ -26,7 +32,7 @@ export default async function PayPage({
     include: {
       organization: true,
       currency: true,
-      payments: { select: { amount: true } },
+      ...outstandingInclude,
       partialPayments: { orderBy: { sortOrder: "asc" } },
     },
   });
@@ -41,12 +47,9 @@ export default async function PayPage({
   const symPos = invoice.currency.symbolPosition;
   const f = (n: number) => formatCurrency(n, sym, symPos, invoice.currency.code);
 
-  const total = invoice.total.toNumber();
-  const paidSum = invoice.payments.reduce(
-    (sum, p) => sum + p.amount.toNumber(),
-    0,
-  );
-  const remaining = total - paidSum;
+  // What the client still owes after payments, client credit, credit notes
+  // and retainer drawdowns: the amount the pay routes charge.
+  const remaining = invoiceOutstanding(invoice);
 
   const isPaid = invoice.status === "PAID" || remaining <= 0;
   const isPayable = PAYABLE_STATUSES.includes(invoice.status);
@@ -58,8 +61,8 @@ export default async function PayPage({
     days: invoice.earlyPayDiscountDays,
     invoiceDate: invoice.date,
     status: invoice.status,
-    total,
-    paidSoFar: paidSum,
+    total: remaining,
+    paidSoFar: 0,
     hasInstallments: invoice.partialPayments.some((pp) => !pp.isPaid),
     redeemedAt: invoice.earlyPayDiscountRedeemedAt,
     now: new Date(),
@@ -132,9 +135,10 @@ export default async function PayPage({
   const unpaidInstallments = invoice.partialPayments
     .filter((pp) => !pp.isPaid)
     .map((pp, idx) => {
-      const amount = pp.isPercentage
-        ? total * Number(pp.amount) / 100
-        : Number(pp.amount);
+      const amount = cappedInstallmentAmount(
+        resolvePartialPaymentAmount(pp, invoice.total),
+        remaining,
+      );
       return {
         id: pp.id,
         label: `Installment #${idx + 1}`,
