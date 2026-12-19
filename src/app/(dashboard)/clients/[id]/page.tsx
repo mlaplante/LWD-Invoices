@@ -5,6 +5,7 @@ import { headers } from "next/headers";
 import { Button } from "@/components/ui/button";
 import { ClientForm } from "@/components/clients/ClientForm";
 import { ArchiveClientButton } from "@/components/clients/ArchiveClientButton";
+import { MergeClientButton } from "@/components/clients/MergeClientButton";
 import { ClientStatementButton } from "@/components/clients/ClientStatementButton";
 import { RetainerPanel } from "@/components/clients/RetainerPanel";
 import { ClientCreditPanel } from "@/components/clients/ClientCreditPanel";
@@ -168,6 +169,7 @@ export default async function ClientDetailPage({
           <MoreActions>
             <PortalPreviewButton target="client" id={client.id} fallbackUrl={portalLink} />
             <ArchiveClientButton clientId={client.id} isArchived={client.isArchived} />
+            <MergeClientButton clientId={client.id} clientName={client.name} />
           </MoreActions>
         </div>
       </div>

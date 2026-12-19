@@ -1,0 +1,89 @@
+import { inngest } from "../client";
+import { db } from "@/server/db";
+import type { WebhookEventName } from "@/lib/webhook-events";
+import {
+  INVOICE_LIFECYCLE_EVENTS,
+  WEBHOOK_DELIVER_TRIGGER,
+  WEBHOOK_EVENT_TRIGGER,
+  WEBHOOK_MAX_RETRIES,
+  attemptWebhookDelivery,
+  dispatchDeliveries,
+  fanOutWebhookEvent,
+  type WebhookEventInput,
+} from "@/server/services/outbound-webhooks";
+
+/**
+ * Outbound webhook fan-out.
+ *
+ * Listens to the explicit `webhooks/event` trigger (client changes, invoice
+ * creation) and to the app's existing invoice lifecycle events, so sends,
+ * portal views and payments reach webhooks from every path that already
+ * fires them (manual, Stripe webhook, autopay, reconciliation, ...).
+ */
+export const fanOutOutboundWebhooks = inngest.createFunction(
+  {
+    id: "outbound-webhooks-fan-out",
+    name: "Outbound Webhooks: Fan Out",
+    triggers: [
+      { event: WEBHOOK_EVENT_TRIGGER },
+      { event: "invoice/sent" },
+      { event: "invoice/viewed" },
+      { event: "invoice/payment.received" },
+    ],
+  },
+  async ({ event }) => {
+    let input: WebhookEventInput | null = null;
+
+    const lifecycle = INVOICE_LIFECYCLE_EVENTS[event.name];
+    if (lifecycle) {
+      const { invoiceId } = event.data as { invoiceId?: string };
+      if (!invoiceId) return { delivered: 0, reason: "no_invoice" };
+      const invoice = await db.invoice.findUnique({
+        where: { id: invoiceId },
+        select: { id: true, organizationId: true },
+      });
+      if (!invoice) return { delivered: 0, reason: "invoice_not_found" };
+      input = {
+        organizationId: invoice.organizationId,
+        event: lifecycle,
+        objectId: invoice.id,
+        userId: null,
+      };
+    } else {
+      const data = event.data as WebhookEventInput & { event: WebhookEventName };
+      if (!data?.organizationId || !data.event || !data.objectId) {
+        return { delivered: 0, reason: "bad_event" };
+      }
+      input = data;
+    }
+
+    const ids = await fanOutWebhookEvent(db, input);
+    await dispatchDeliveries(ids, inngest);
+    return { delivered: ids.length };
+  },
+);
+
+/**
+ * Delivers one webhook. A failed attempt throws so Inngest retries it with
+ * backoff; the last attempt marks the delivery FAILED instead of throwing.
+ */
+export const deliverOutboundWebhook = inngest.createFunction(
+  {
+    id: "outbound-webhooks-deliver",
+    name: "Outbound Webhooks: Deliver",
+    retries: WEBHOOK_MAX_RETRIES,
+    triggers: [{ event: WEBHOOK_DELIVER_TRIGGER }],
+  },
+  async ({ event, attempt }) => {
+    const { deliveryId } = event.data as { deliveryId?: string };
+    if (!deliveryId) return { status: "skipped" };
+
+    const { done, result } = await attemptWebhookDelivery(db, deliveryId, {
+      finalAttempt: attempt >= WEBHOOK_MAX_RETRIES,
+    });
+    if (!done) {
+      throw new Error(`Webhook delivery ${deliveryId} failed: ${result?.error ?? "unknown"}`);
+    }
+    return { status: result?.ok ? "succeeded" : "finished" };
+  },
+);
