@@ -588,6 +588,64 @@ describe("Credit Notes Router Procedures", () => {
       expect(ctx.db.creditNoteApplication.create).toHaveBeenCalled();
     });
 
+    // The balance a credit note can cover counts client credit and retainer
+    // drawdowns already applied, not just payments and other credit notes.
+    it("marks the invoice PAID when the note clears a balance reduced by client credit and a retainer", async () => {
+      ctx.db.organization.findFirst.mockResolvedValue({ id: "test-org-123" });
+      ctx.db.invoice.findFirst
+        .mockResolvedValueOnce({
+          id: "cn_1",
+          type: InvoiceType.CREDIT_NOTE,
+          total: 1000,
+          creditNoteStatus: "ISSUED",
+          creditNotesIssued: [],
+        })
+        .mockResolvedValueOnce({
+          id: "inv_1",
+          number: "INV-001",
+          total: 100,
+          creditApplied: 30,
+          retainerApplied: 30,
+          payments: [],
+          creditNotesReceived: [],
+        });
+      ctx.db.creditNoteApplication.create.mockResolvedValue({ id: "cna_1", amount: 40 });
+      ctx.db.auditLog.create.mockResolvedValue({});
+
+      await caller.applyToInvoice({ creditNoteId: "cn_1", invoiceId: "inv_1", amount: 40 });
+
+      expect(ctx.db.invoice.update).toHaveBeenCalledWith({
+        where: { id: "inv_1" },
+        data: { status: InvoiceStatus.PAID },
+      });
+    });
+
+    it("refuses a credit note larger than what client credit and a retainer leave owing", async () => {
+      ctx.db.organization.findFirst.mockResolvedValue({ id: "test-org-123" });
+      ctx.db.invoice.findFirst
+        .mockResolvedValueOnce({
+          id: "cn_1",
+          type: InvoiceType.CREDIT_NOTE,
+          total: 1000,
+          creditNoteStatus: "ISSUED",
+          creditNotesIssued: [],
+        })
+        .mockResolvedValueOnce({
+          id: "inv_1",
+          number: "INV-001",
+          total: 100,
+          creditApplied: 30,
+          retainerApplied: 30,
+          payments: [],
+          creditNotesReceived: [],
+        });
+
+      await expect(
+        caller.applyToInvoice({ creditNoteId: "cn_1", invoiceId: "inv_1", amount: 50 }),
+      ).rejects.toMatchObject({ code: "BAD_REQUEST" });
+      expect(ctx.db.creditNoteApplication.create).not.toHaveBeenCalled();
+    });
+
     it("throws error when amount exceeds credit remaining", async () => {
       ctx.db.organization.findFirst.mockResolvedValue({
         id: "test-org-123",

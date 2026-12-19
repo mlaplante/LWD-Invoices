@@ -6,11 +6,16 @@ import type Stripe from "stripe";
 import { logAudit } from "@/server/services/audit";
 import { sendPaymentReceiptEmail } from "@/server/services/payment-receipt-email";
 import { saveStripeCard } from "@/server/services/save-stripe-card";
+import {
+  cappedInstallmentAmount,
+  invoiceOutstanding,
+  readBaseAmountCents,
+  splitCapturedAmount,
+} from "@/server/services/invoice-outstanding";
 import { getStripeClient } from "@/server/services/stripe";
 import { validateStripeWebhook } from "@/server/services/stripe-webhook-validator";
 import { markProcessed, wasProcessed } from "@/server/services/webhook-dedup";
 import {
-  computeEarlyPayRedemption,
   earlyPayDiscountLabel,
 } from "@/server/services/early-payment-discount";
 import {
@@ -272,7 +277,11 @@ export async function POST(req: NextRequest) {
 
     const invoice = await db.invoice.findUnique({
       where: { id: invoiceId, organizationId: orgId },
-      include: { partialPayments: true, payments: true },
+      include: {
+        partialPayments: true,
+        payments: true,
+        creditNotesReceived: { select: { amount: true } },
+      },
     });
     if (!invoice) {
       return webhookJson({ error: "Invoice not found" }, { status: 404 });
@@ -280,14 +289,16 @@ export async function POST(req: NextRequest) {
 
     const chargedAmount = (intent.amount_received ?? intent.amount ?? 0) / 100;
     const invoiceTotal = invoice.total.toNumber();
-    const existingTotal = invoice.payments.reduce(
-      (sum, p) => sum + p.amount.toNumber(),
-      0,
-    );
+    // Owed before this charge: total less payments, client credit, credit
+    // notes and retainer drawdowns (the same figure the charge was priced on).
+    const outstandingBefore = invoiceOutstanding(invoice);
     const partialPaymentId = intent.metadata?.partialPaymentId;
 
-    let paymentAmount: number;
-    let surchargeAmount: number;
+    // The base the charge was priced on (before surcharge), when the charge
+    // path recorded it. Lets the split below tell surcharge from overpayment.
+    const pricedBaseCents = readBaseAmountCents(intent.metadata);
+
+    let owedCents: number;
     if (partialPaymentId) {
       const installment = invoice.partialPayments.find(
         (pp) => pp.id === partialPaymentId,
@@ -295,21 +306,32 @@ export async function POST(req: NextRequest) {
       if (!installment || installment.isPaid) {
         return ackProcessed(event.id);
       }
-      const installmentAmount = installment.isPercentage
+      const scheduledAmount = installment.isPercentage
         ? (installment.amount.toNumber() / 100) * invoiceTotal
         : installment.amount.toNumber();
-      paymentAmount = Math.min(installmentAmount, chargedAmount);
-      surchargeAmount = Math.max(0, chargedAmount - paymentAmount);
+      // The charge paths cap an installment at what is still owed.
+      owedCents = Math.round(
+        (outstandingBefore > 0 || pricedBaseCents != null
+          ? cappedInstallmentAmount(scheduledAmount, outstandingBefore)
+          : scheduledAmount) * 100,
+      );
     } else {
       // Never credit more than Stripe actually captured. A charge smaller than
       // the outstanding balance means something the Intent doesn't carry shrank
       // it (an early-pay discount, booked by the inline path that failed), so
       // the invoice lands PARTIALLY_PAID and the notification below asks a human
       // to reconcile rather than this guessing at the discount.
-      const remaining = invoiceTotal - existingTotal;
-      paymentAmount = remaining > 0 ? Math.min(remaining, chargedAmount) : chargedAmount;
-      surchargeAmount = Math.max(0, chargedAmount - paymentAmount);
+      owedCents = Math.round(outstandingBefore * 100);
     }
+    const split = splitCapturedAmount({
+      capturedCents: intent.amount_received ?? intent.amount ?? 0,
+      owedCents,
+      pricedBaseCents,
+    });
+    const paymentAmount = split.paymentCents / 100;
+    const surchargeAmount = split.surchargeCents / 100;
+    const overpaymentAmount = split.overpaymentCents / 100;
+    const settlesInvoice = outstandingBefore - paymentAmount <= 0.005;
 
     try {
       await db.$transaction(async (tx) => {
@@ -321,6 +343,7 @@ export async function POST(req: NextRequest) {
             transactionId: intent.id,
             invoiceId,
             organizationId: orgId,
+            ...(overpaymentAmount > 0 ? { notes: overpaymentNote(overpaymentAmount) } : {}),
           },
         });
 
@@ -338,7 +361,7 @@ export async function POST(req: NextRequest) {
           await tx.invoice.update({
             where: { id: invoiceId, organizationId: orgId },
             data: {
-              status: allPartials.every((pp) => pp.isPaid)
+              status: allPartials.every((pp) => pp.isPaid) || settlesInvoice
                 ? InvoiceStatus.PAID
                 : InvoiceStatus.PARTIALLY_PAID,
             },
@@ -347,7 +370,7 @@ export async function POST(req: NextRequest) {
           await tx.invoice.update({
             where: { id: invoiceId, organizationId: orgId },
             data: {
-              status: existingTotal + paymentAmount >= invoiceTotal
+              status: settlesInvoice
                 ? InvoiceStatus.PAID
                 : InvoiceStatus.PARTIALLY_PAID,
             },
@@ -389,7 +412,7 @@ export async function POST(req: NextRequest) {
       await notifyOrgAdmins(orgId, {
         type: "INVOICE_PAID",
         title: `Recovered an unrecorded payment on Invoice #${invoice.number}`,
-        body: `A ${chargedAmount.toFixed(2)} charge succeeded in Stripe but was never recorded by the app. It has been recorded now — please confirm the invoice balance is correct.`,
+        body: `A ${chargedAmount.toFixed(2)} charge succeeded in Stripe but was never recorded by the app. It has been recorded now — please confirm the invoice balance is correct.${overpaymentAmount > 0 ? ` ${overpaymentAmount.toFixed(2)} of it is more than the invoice owed; refund it or apply it as credit.` : ""}`,
         link: `/invoices/${invoiceId}`,
       });
     } catch (err) {
@@ -463,7 +486,11 @@ export async function POST(req: NextRequest) {
 
     const invoice = await db.invoice.findUnique({
       where: { id: invoiceId, organizationId: orgId },
-      include: { partialPayments: true, payments: true },
+      include: {
+        partialPayments: true,
+        payments: true,
+        creditNotesReceived: { select: { amount: true } },
+      },
     });
 
     if (!invoice) {
@@ -538,6 +565,10 @@ export async function POST(req: NextRequest) {
     const invoiceTotal = invoice.total.toNumber();
     const transactionId =
       (session.payment_intent as string | undefined) ?? session.id;
+    // The base the session was priced on (before surcharge), when recorded.
+    const pricedBaseCents = readBaseAmountCents(session.metadata);
+    // Set inside the transaction when the client paid more than was owed.
+    let overpaymentAmount = 0;
 
     await db.$transaction(async (tx) => {
       if (partialPaymentId) {
@@ -549,20 +580,35 @@ export async function POST(req: NextRequest) {
           return; // idempotency or not found
         }
 
-        const scheduledAmount = installment.isPercentage
+        // The checkout capped the installment at what was still owed (credit,
+        // credit notes and retainer drawdowns count), so book against the
+        // same cap. A legacy session (no recorded base) with nothing owed any
+        // more falls back to the schedule so the captured money is still
+        // recorded as payment rather than called surcharge.
+        const outstandingBefore = invoiceOutstanding(invoice);
+        const rawScheduled = installment.isPercentage
           ? (installment.amount.toNumber() / 100) * invoiceTotal
           : installment.amount.toNumber();
+        const scheduledAmount = outstandingBefore > 0 || pricedBaseCents != null
+          ? cappedInstallmentAmount(rawScheduled, outstandingBefore)
+          : rawScheduled;
         // Never book more than Stripe captured. The installment is re-read
         // from the current row, so an edit made while the Checkout Session
         // was open (up to 24h) could otherwise record a larger payment than
         // the money actually collected.
-        const installmentAmount = Math.min(scheduledAmount, chargedAmount);
-        if (installmentAmount < scheduledAmount - 0.005) {
+        const split = splitCapturedAmount({
+          capturedCents: amountTotal,
+          owedCents: Math.round(scheduledAmount * 100),
+          pricedBaseCents,
+        });
+        const installmentAmount = split.paymentCents / 100;
+        const surchargeAmount = split.surchargeCents / 100;
+        overpaymentAmount = split.overpaymentCents / 100;
+        if (split.shortCents > 0) {
           console.error(
             `[stripe-webhook] installment ${partialPaymentId} on invoice ${invoiceId}: captured ${chargedAmount} is less than scheduled ${scheduledAmount}; booked the captured amount — needs reconciliation`,
           );
         }
-        const surchargeAmount = Math.max(0, chargedAmount - installmentAmount);
 
         await tx.payment.create({
           data: {
@@ -572,6 +618,7 @@ export async function POST(req: NextRequest) {
             transactionId,
             invoiceId,
             organizationId: orgId,
+            ...(overpaymentAmount > 0 ? { notes: overpaymentNote(overpaymentAmount) } : {}),
           },
         });
 
@@ -589,7 +636,12 @@ export async function POST(req: NextRequest) {
         const allPartials = await tx.partialPayment.findMany({
           where: { invoiceId },
         });
-        const allPaid = allPartials.every((pp) => pp.isPaid);
+        // Also PAID once the balance is cleared, even if later installments
+        // are still on the schedule (credit applied after it was set can
+        // cover them).
+        const allPaid =
+          allPartials.every((pp) => pp.isPaid) ||
+          outstandingBefore - installmentAmount <= 0.005;
 
         await tx.invoice.update({
           where: { id: invoiceId, organizationId: orgId },
@@ -602,10 +654,11 @@ export async function POST(req: NextRequest) {
         });
       } else {
         // --- Full payment / pay full balance ---
-        const existingTotal = invoice.payments.reduce(
-          (sum, p) => sum + p.amount.toNumber(),
-          0
-        );
+        // What the client owed before this payment: total less payments,
+        // client credit, credit notes and retainer drawdowns. Using payments
+        // alone made a correct (smaller) charge look like an underpayment and
+        // overstated the discounted payment row.
+        const outstandingBefore = invoiceOutstanding(invoice);
 
         // Early-pay discount redemption: the checkout charged the discounted
         // balance (metadata written by createStripeCheckout). Book the
@@ -617,22 +670,10 @@ export async function POST(req: NextRequest) {
           metaDiscount > 0 &&
           !invoice.earlyPayDiscountRedeemedAt &&
           invoice.earlyPayDiscountPercent
-            ? Math.min(metaDiscount, invoiceTotal - existingTotal)
+            ? Math.min(metaDiscount, outstandingBefore)
             : 0;
 
-        let paymentAmount: number;
-        let surchargeAmount: number;
-        let underpaid = false;
         if (earlyPayDiscount > 0) {
-          const redemption = computeEarlyPayRedemption({
-            invoiceTotal,
-            existingPaid: existingTotal,
-            discountAmount: earlyPayDiscount,
-            chargedAmount,
-          });
-          paymentAmount = redemption.paymentAmount;
-          surchargeAmount = redemption.surchargeAmount;
-
           const percent = invoice.earlyPayDiscountPercent?.toNumber() ?? 0;
           const days = invoice.earlyPayDiscountDays ?? 0;
           await tx.invoiceLine.create({
@@ -648,21 +689,25 @@ export async function POST(req: NextRequest) {
               total: -earlyPayDiscount,
             },
           });
-        } else {
-          const balance = invoiceTotal - existingTotal;
-          // Never book more than Stripe captured. The balance is re-read
-          // from the current invoice, so if the total was raised while the
-          // Checkout Session was open, the charge covers only part of it.
-          if (balance > 0 && chargedAmount < balance - 0.005) {
-            underpaid = true;
-            paymentAmount = chargedAmount;
-            console.error(
-              `[stripe-webhook] invoice ${invoiceId}: captured ${chargedAmount} is less than balance ${balance}; booked as a partial payment`,
-            );
-          } else {
-            paymentAmount = balance > 0 ? balance : chargedAmount;
-          }
-          surchargeAmount = Math.max(0, chargedAmount - paymentAmount);
+        }
+
+        // Never book more than Stripe captured, and tell surcharge from
+        // overpayment by the base the session was priced on. If the balance
+        // was raised while the session was open, the charge covers only part
+        // of it and the invoice stays PARTIALLY_PAID.
+        const split = splitCapturedAmount({
+          capturedCents: amountTotal,
+          owedCents: Math.round((outstandingBefore - earlyPayDiscount) * 100),
+          pricedBaseCents,
+        });
+        const paymentAmount = split.paymentCents / 100;
+        const surchargeAmount = split.surchargeCents / 100;
+        overpaymentAmount = split.overpaymentCents / 100;
+        const underpaid = split.shortCents > 0;
+        if (underpaid) {
+          console.error(
+            `[stripe-webhook] invoice ${invoiceId}: captured ${chargedAmount} is less than balance ${outstandingBefore - earlyPayDiscount}; booked as a partial payment`,
+          );
         }
 
         await tx.payment.create({
@@ -673,6 +718,7 @@ export async function POST(req: NextRequest) {
             transactionId,
             invoiceId,
             organizationId: orgId,
+            ...(overpaymentAmount > 0 ? { notes: overpaymentNote(overpaymentAmount) } : {}),
           },
         });
 
@@ -709,6 +755,24 @@ export async function POST(req: NextRequest) {
         });
       }
     });
+
+    // The invoice changed while the client was paying (or the session was
+    // priced before credit was applied): the extra is on the payment row with
+    // a note; make sure a person decides whether to refund it or keep it as
+    // credit.
+    if (overpaymentAmount > 0) {
+      try {
+        const { notifyOrgAdmins } = await import("@/server/services/notifications");
+        await notifyOrgAdmins(orgId, {
+          type: "INVOICE_PAID",
+          title: `Invoice #${invoice.number} was overpaid`,
+          body: `A client payment came to ${overpaymentAmount.toFixed(2)} more than the invoice still owed (its balance changed while they were paying). It's recorded on the invoice; refund it or apply it as credit.`,
+          link: `/invoices/${invoiceId}`,
+        });
+      } catch (err) {
+        console.error("[stripe-webhook] overpayment notify failed:", err);
+      }
+    }
 
     // Credit client balance for deposit invoices (full payment only)
     if (!partialPaymentId && invoice.type === InvoiceType.DEPOSIT) {
@@ -970,4 +1034,9 @@ async function handleMultiInvoiceCheckout(
       link: `/clients/${outcome.clientId}`,
     });
   }
+}
+
+/** Note on a payment row whose amount includes more than the invoice owed. */
+function overpaymentNote(amount: number): string {
+  return `Includes an overpayment of ${amount.toFixed(2)}: the invoice balance changed while this payment was in progress`;
 }

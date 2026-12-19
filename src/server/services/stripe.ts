@@ -1,5 +1,6 @@
 import Stripe from "stripe";
 import type { Prisma } from "@/generated/prisma";
+import { BASE_AMOUNT_METADATA_KEY } from "./invoice-outstanding";
 type Decimal = Prisma.Decimal;
 
 // No explicit `apiVersion`: stripe-node defaults to the API version its types
@@ -49,6 +50,9 @@ export async function createCheckoutSession(opts: {
   const { stripeClient, invoice, surcharge, appUrl, partialPaymentId, amountOverride, successUrl, cancelUrl } = opts;
 
   const baseAmount = amountOverride ?? invoice.total.toNumber();
+  // Recorded on the Session and Intent so the webhook can tell the surcharge
+  // from an overpayment when the invoice changes while checkout is open.
+  const baseAmountCents = String(Math.round(baseAmount * 100));
   const chargedAmount = baseAmount * (1 + surcharge / 100);
   // Stripe expects amount in smallest currency unit (cents)
   const amountCents = Math.round(chargedAmount * 100);
@@ -117,6 +121,7 @@ export async function createCheckoutSession(opts: {
         clientId: invoice.clientId,
         source: "checkout",
         ...(partialPaymentId ? { partialPaymentId } : {}),
+        [BASE_AMOUNT_METADATA_KEY]: baseAmountCents,
       },
     },
     metadata: {
@@ -126,6 +131,7 @@ export async function createCheckoutSession(opts: {
       clientId: invoice.clientId,
       ...(partialPaymentId ? { partialPaymentId } : {}),
       ...(opts.extraMetadata ?? {}),
+      [BASE_AMOUNT_METADATA_KEY]: baseAmountCents,
     },
     success_url: successUrl ?? `${appUrl}/portal/${invoice.portalToken}/payment-success?session_id={CHECKOUT_SESSION_ID}`,
     cancel_url: cancelUrl ?? `${appUrl}/portal/${invoice.portalToken}`,

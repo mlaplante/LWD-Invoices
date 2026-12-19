@@ -11,6 +11,7 @@ import {
   type TaxInput,
 } from "../services/tax-calculator";
 import { logAudit } from "../services/audit";
+import { invoiceOutstanding } from "../services/invoice-outstanding";
 import { generatePortalToken } from "@/lib/portal-session";
 
 export function validateCreditApplication(
@@ -487,15 +488,10 @@ export const creditNotesRouter = router({
       );
       const creditRemaining = Number(creditNote.total) - totalApplied;
 
-      const totalPaid = invoice.payments.reduce(
-        (sum, p) => sum + Number(p.amount),
-        0,
-      );
-      const creditApplied = invoice.creditNotesReceived.reduce(
-        (sum, a) => sum + Number(a.amount),
-        0,
-      );
-      const invoiceBalance = Number(invoice.total) - totalPaid - creditApplied;
+      // What the invoice still owes after payments, client credit, credit
+      // notes and retainer drawdowns: the cap for this application and the
+      // test for marking it PAID.
+      const invoiceBalance = invoiceOutstanding(invoice);
 
       try {
         validateCreditApplication(input.amount, creditRemaining, invoiceBalance);
@@ -526,7 +522,7 @@ export const creditNotesRouter = router({
 
       // Check if invoice is now fully paid
       const newInvoiceBalance = invoiceBalance - input.amount;
-      if (newInvoiceBalance <= 0) {
+      if (newInvoiceBalance <= 0.005) {
         await ctx.db.invoice.update({
           where: { id: invoice.id },
           data: { status: InvoiceStatus.PAID },

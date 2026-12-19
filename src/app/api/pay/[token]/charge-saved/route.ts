@@ -10,6 +10,13 @@ import {
   resolveEarlyPayOffer,
 } from "@/server/services/early-payment-discount";
 import { resolveAppUrlFromHeaders } from "@/lib/app-url";
+import { resolvePartialPaymentAmount } from "@/server/services/partial-payments";
+import {
+  BASE_AMOUNT_METADATA_KEY,
+  cappedInstallmentAmount,
+  invoiceOutstanding,
+  outstandingInclude,
+} from "@/server/services/invoice-outstanding";
 import { cookies } from "next/headers";
 import { getPortalSessionSecret, verifyPortalSession } from "@/lib/portal-session";
 import { createRateLimiter } from "@/lib/rate-limit";
@@ -48,7 +55,7 @@ export async function POST(
       client: true,
       currency: true,
       organization: true,
-      payments: { select: { amount: true } },
+      ...outstandingInclude,
       partialPayments: { orderBy: { sortOrder: "asc" } },
     },
   });
@@ -111,7 +118,10 @@ export async function POST(
   }
 
   const total = invoice.total.toNumber();
-  const paidSum = invoice.payments.reduce((s, p) => s + p.amount.toNumber(), 0);
+  // What the client still owes after payments, client credit, credit notes and
+  // retainer drawdowns. Charging total - payments overcharged any invoice with
+  // credit or a retainer applied.
+  const outstanding = invoiceOutstanding(invoice);
   let chargeAmount: number;
 
   if (partialPaymentId) {
@@ -119,11 +129,12 @@ export async function POST(
     if (!installment || installment.isPaid) {
       return NextResponse.json({ error: "Installment not found or already paid" }, { status: 400 });
     }
-    chargeAmount = installment.isPercentage
-      ? total * Number(installment.amount) / 100
-      : Number(installment.amount);
+    chargeAmount = cappedInstallmentAmount(
+      resolvePartialPaymentAmount(installment, invoice.total),
+      outstanding,
+    );
   } else {
-    chargeAmount = total - paidSum;
+    chargeAmount = outstanding;
   }
 
   // Early-pay discount: same offer the checkout surfaces; this path records
@@ -135,8 +146,8 @@ export async function POST(
         days: invoice.earlyPayDiscountDays,
         invoiceDate: invoice.date,
         status: invoice.status,
-        total,
-        paidSoFar: paidSum,
+        total: outstanding,
+        paidSoFar: 0,
         hasInstallments: invoice.partialPayments.some((pp) => !pp.isPaid),
         redeemedAt: invoice.earlyPayDiscountRedeemedAt,
         now: new Date(),
@@ -185,6 +196,7 @@ export async function POST(
         // fails the webhook is the only thing left to record it.
         source: "charge_saved",
         ...(partialPaymentId ? { partialPaymentId } : {}),
+        [BASE_AMOUNT_METADATA_KEY]: String(Math.round(chargeAmount * 100)),
       },
     }, { idempotencyKey });
 
@@ -238,12 +250,17 @@ export async function POST(
         ? total - earlyPayOffer.discountAmount
         : total;
 
+      // Re-read payments inside the transaction; credit, credit notes and
+      // retainer drawdowns count toward "paid" exactly as they did when the
+      // charge was priced.
       const allPayments = await tx.payment.findMany({
         where: { invoiceId: invoice.id },
-        select: { amount: true },
+        select: { amount: true, method: true },
       });
-      const totalPaid = allPayments.reduce((s, p) => s + p.amount.toNumber(), 0);
-      const newStatus = totalPaid >= effectiveTotal ? "PAID" : "PARTIALLY_PAID";
+      const newStatus =
+        invoiceOutstanding({ ...invoice, total: effectiveTotal, payments: allPayments }) <= 0
+          ? "PAID"
+          : "PARTIALLY_PAID";
 
       await tx.invoice.update({
         where: { id: invoice.id },

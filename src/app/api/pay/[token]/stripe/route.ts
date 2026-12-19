@@ -10,6 +10,12 @@ import { headers } from "next/headers";
 import { createRateLimiter } from "@/lib/rate-limit";
 import { safeErrorResponse } from "@/lib/api-errors";
 import { resolveEarlyPayOffer } from "@/server/services/early-payment-discount";
+import { resolvePartialPaymentAmount } from "@/server/services/partial-payments";
+import {
+  cappedInstallmentAmount,
+  invoiceOutstanding,
+  outstandingInclude,
+} from "@/server/services/invoice-outstanding";
 import { resolveAppUrlFromHeaders } from "@/lib/app-url";
 import { cookies } from "next/headers";
 import { getPortalSessionSecret, verifyPortalSession } from "@/lib/portal-session";
@@ -49,7 +55,7 @@ export async function GET(
     where: { portalToken: token },
     include: {
       currency: true,
-      payments: { select: { amount: true } },
+      ...outstandingInclude,
       partialPayments: true,
       client: { select: { email: true, name: true, stripeCustomerId: true, portalPassphraseHash: true } },
     },
@@ -102,11 +108,9 @@ export async function GET(
     });
   }
 
-  const totalPaid = invoice.payments.reduce(
-    (sum, p) => sum + p.amount.toNumber(),
-    0,
-  );
-  const remaining = invoice.total.toNumber() - totalPaid;
+  // What the client still owes: total less payments, client credit, credit
+  // notes and retainer drawdowns already applied. Never the bare total.
+  const remaining = invoiceOutstanding(invoice);
 
   const hdrs = await headers();
   const appUrl = getAppUrl(hdrs);
@@ -129,9 +133,10 @@ export async function GET(
     if (!pp || pp.isPaid) {
       return NextResponse.redirect(new URL(`/pay/${token}`, appUrl), 303);
     }
-    payAmount = pp.isPercentage
-      ? invoice.total.toNumber() * Number(pp.amount) / 100
-      : Number(pp.amount);
+    payAmount = cappedInstallmentAmount(
+      resolvePartialPaymentAmount(pp, invoice.total),
+      remaining,
+    );
   } else {
     // Same early-pay discount the portal checkout applies — both pay
     // surfaces must charge identically inside the window.
@@ -140,8 +145,8 @@ export async function GET(
       days: invoice.earlyPayDiscountDays,
       invoiceDate: invoice.date,
       status: invoice.status,
-      total: invoice.total.toNumber(),
-      paidSoFar: totalPaid,
+      total: remaining,
+      paidSoFar: 0,
       hasInstallments: invoice.partialPayments.some((pp) => !pp.isPaid),
       redeemedAt: invoice.earlyPayDiscountRedeemedAt,
       now: new Date(),

@@ -2,6 +2,7 @@ import { z } from "zod";
 import { TRPCError } from "@trpc/server";
 import { router, requireRole, protectedProcedure } from "../trpc";
 import { validateDeposit, validateDrawdown } from "../services/retainers";
+import { invoiceOutstanding } from "../services/invoice-outstanding";
 import { Prisma } from "@/generated/prisma";
 import { computeMoneyBurndown } from "@/server/services/retainer-burndown";
 import { assertInOrg } from "../lib/get-for-org";
@@ -148,22 +149,25 @@ export const retainersRouter = router({
           // Fetch invoice
           const invoice = await tx.invoice.findFirst({
             where: { id: input.invoiceId, organizationId: ctx.orgId },
-            include: { payments: { select: { amount: true } } },
+            include: {
+              payments: { select: { amount: true, method: true } },
+              creditNotesReceived: { select: { amount: true } },
+            },
           });
           if (!invoice) {
             throw new TRPCError({ code: "NOT_FOUND", message: "Invoice not found" });
           }
 
-          const totalPaid = invoice.payments.reduce(
-            (s, p) => s + Number(p.amount),
-            0,
-          );
+          // Everything already covering the invoice counts (payments, client
+          // credit, credit notes, earlier drawdowns), so a drawdown can't take
+          // more than is still owed and PAID reflects the real balance.
+          const outstanding = invoiceOutstanding(invoice);
 
           const drawdownError = validateDrawdown({
             retainerBalance: Number(retainer.balance),
-            invoiceTotal: Number(invoice.total),
-            invoicePaid: totalPaid,
-            retainerAlreadyApplied: Number(invoice.retainerApplied),
+            invoiceTotal: outstanding,
+            invoicePaid: 0,
+            retainerAlreadyApplied: 0,
             requestedAmount: input.amount,
           });
           if (drawdownError) {
@@ -188,9 +192,7 @@ export const retainersRouter = router({
           });
 
           // Update invoice retainerApplied
-          const newRetainerApplied = Number(invoice.retainerApplied) + input.amount;
-          const totalCovered = totalPaid + newRetainerApplied;
-          const isFullyPaid = totalCovered >= Number(invoice.total);
+          const isFullyPaid = outstanding - input.amount <= 0.005;
 
           await tx.invoice.update({
             where: { id: invoice.id },

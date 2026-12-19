@@ -28,6 +28,8 @@ function mockInvoice(overrides: Record<string, unknown> = {}) {
     status: "SENT",
     total: decimal(123.45),
     currency: { code: "USD" },
+    payments: [],
+    creditNotesReceived: [],
     clientId: "client_1",
     organizationId: "org_1",
     client: {
@@ -317,5 +319,86 @@ describe("attemptOffSessionCharge installment option", () => {
     db.paymentAttempt.findFirst = vi.fn().mockResolvedValue({ id: "pending", status: "PENDING" });
     const attempted = await attemptOffSessionCharge({ db, invoiceId: "inv_1", kind: "INSTALLMENT_AUTOPAY:pp_1", method: "stripe_installment_autopay", idempotencyKey: "y", installment: { id: "pp_1", amount: 40 } });
     expect(attempted).toMatchObject({ status: "SKIPPED" });
+  });
+});
+
+// Off-session charges (recurring autopay, dunning retries, installment
+// autopay) charge what is still owed, never the bare invoice total.
+describe("attemptOffSessionCharge charges the outstanding balance", () => {
+  function setup(invoiceOverrides: Record<string, unknown>) {
+    const db = buildDb();
+    const stripe: any = { paymentIntents: { create: vi.fn().mockResolvedValue({ id: "pi_out", status: "succeeded" }) } };
+    db.invoice.findUnique.mockResolvedValue(mockInvoice(invoiceOverrides));
+    db.paymentAttempt.findUnique.mockResolvedValue(null);
+    db.paymentAttempt.findFirst = vi.fn().mockResolvedValue(null);
+    db.paymentAttempt.create.mockResolvedValue({ id: "attempt_out" });
+    db.paymentAttempt.update.mockResolvedValue({});
+    db.savedPaymentMethod.findFirst.mockResolvedValue(mockSavedMethod());
+    db.partialPayment.update.mockResolvedValue({});
+    db.payment.create.mockResolvedValue({});
+    db.invoice.update.mockResolvedValue({});
+    return { db, stripe };
+  }
+
+  it("a dunning retry after a partial payment charges only the remainder", async () => {
+    const { db, stripe } = setup({
+      status: "PARTIALLY_PAID",
+      payments: [{ amount: decimal(23.45), method: "manual" }],
+      creditApplied: decimal(10),
+    });
+
+    const result = await attemptOffSessionCharge({
+      db,
+      invoiceId: "inv_1",
+      kind: "DUNNING_RETRY_1",
+      method: "stripe_autopay",
+      idempotencyKey: "dunning:inv_1:DUNNING_RETRY_1",
+      stripeClient: stripe,
+    });
+
+    expect(result).toMatchObject({ status: "SUCCEEDED", amount: 90 });
+    expect(stripe.paymentIntents.create).toHaveBeenCalledWith(expect.objectContaining({ amount: 9000 }), expect.anything());
+    expect(db.payment.create).toHaveBeenCalledWith({ data: expect.objectContaining({ amount: 90 }) });
+    expect(db.invoice.update).toHaveBeenCalledWith({ where: { id: "inv_1" }, data: { status: "PAID" } });
+  });
+
+  it("skips without charging when credit and retainer already cover the invoice", async () => {
+    const { db, stripe } = setup({
+      retainerApplied: decimal(100),
+      creditNotesReceived: [{ amount: decimal(23.45) }],
+    });
+
+    const result = await attemptOffSessionCharge({
+      db,
+      invoiceId: "inv_1",
+      kind: "AUTOPAY",
+      method: "stripe_autopay",
+      idempotencyKey: "autopay:inv_1",
+      stripeClient: stripe,
+    });
+
+    expect(result).toMatchObject({ status: "SKIPPED" });
+    expect(stripe.paymentIntents.create).not.toHaveBeenCalled();
+    expect(db.paymentAttempt.create).not.toHaveBeenCalled();
+  });
+
+  it("caps an installment at the balance and marks the invoice paid when it clears it", async () => {
+    const { db, stripe } = setup({ creditApplied: decimal(100) });
+    db.partialPayment.findUnique.mockResolvedValue({ id: "pp_2", invoiceId: "inv_1", isPaid: false });
+    db.partialPayment.findMany.mockResolvedValue([{ id: "pp_1", isPaid: true }, { id: "pp_2", isPaid: true }, { id: "pp_3", isPaid: false }]);
+
+    const result = await attemptOffSessionCharge({
+      db,
+      invoiceId: "inv_1",
+      kind: "INSTALLMENT_AUTOPAY:pp_2",
+      method: "stripe_installment_autopay",
+      idempotencyKey: "installment-autopay:pp_2",
+      installment: { id: "pp_2", amount: 60 },
+      stripeClient: stripe,
+    });
+
+    expect(result).toMatchObject({ status: "SUCCEEDED", amount: 23.45 });
+    expect(stripe.paymentIntents.create).toHaveBeenCalledWith(expect.objectContaining({ amount: 2345 }), expect.anything());
+    expect(db.invoice.update).toHaveBeenCalledWith({ where: { id: "inv_1" }, data: { status: "PAID" } });
   });
 });

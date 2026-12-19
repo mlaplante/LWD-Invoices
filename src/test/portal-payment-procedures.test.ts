@@ -150,7 +150,8 @@ describe("Portal Payment Procedures", () => {
             organizationId: "org-1",
           }),
           surcharge: 2.5,
-          amountOverride: undefined,
+          // The outstanding balance, never left to default to the bare total.
+          amountOverride: 500,
           partialPaymentId: undefined,
         })
       );
@@ -514,6 +515,102 @@ describe("Portal Payment Procedures", () => {
           process.env.NEXT_PUBLIC_APP_URL = originalEnv;
         }
       }
+    });
+  });
+
+  // The portal checkout charges what the client still owes: total less
+  // payments, client credit, credit notes and retainer drawdowns. It used to
+  // charge the bare total (default button) or total less payments.
+  describe("createStripeCheckout charges the outstanding balance", () => {
+    const amountCharged = () =>
+      vi.mocked(createCheckoutSession).mock.calls[0][0].amountOverride;
+
+    beforeEach(() => {
+      ctx.db.gatewaySetting.findUnique.mockResolvedValue(mockGateway);
+      ctx.db.creditNoteApplication.findMany.mockResolvedValue([]);
+    });
+
+    it("charges the remainder after a partial payment, not the total", async () => {
+      ctx.db.invoice.findUnique.mockResolvedValue(
+        makeInvoice({
+          status: InvoiceStatus.PARTIALLY_PAID,
+          payments: [{ amount: new Decimal("200.00"), method: "manual" }],
+        }),
+      );
+      await caller.createStripeCheckout({ token: "test-portal-token" });
+      expect(amountCharged()).toBe(300);
+    });
+
+    it("subtracts client credit, credit notes and retainer drawdowns", async () => {
+      ctx.db.invoice.findUnique.mockResolvedValue(
+        makeInvoice({
+          creditApplied: new Decimal("50.00"),
+          retainerApplied: new Decimal("100.00"),
+        }),
+      );
+      ctx.db.creditNoteApplication.findMany.mockResolvedValue([
+        { amount: new Decimal("25.00") },
+      ]);
+      await caller.createStripeCheckout({ token: "test-portal-token", payFullBalance: true });
+      expect(amountCharged()).toBe(325);
+      // Credit notes are read scoped to this invoice and org.
+      expect(ctx.db.creditNoteApplication.findMany).toHaveBeenCalledWith(
+        expect.objectContaining({ where: { invoiceId: "inv-1", organizationId: "org-1" } }),
+      );
+    });
+
+    it("caps an installment at the outstanding balance", async () => {
+      ctx.db.invoice.findUnique.mockResolvedValue(
+        makeInvoice({ creditApplied: new Decimal("400.00") }),
+      );
+      ctx.db.partialPayment.findUnique.mockResolvedValue({
+        id: "pp-1",
+        invoiceId: "inv-1",
+        isPaid: false,
+        isPercentage: true,
+        amount: new Decimal("50"),
+      });
+      await caller.createStripeCheckout({ token: "test-portal-token", partialPaymentId: "pp-1" });
+      expect(amountCharged()).toBe(100);
+      expect(vi.mocked(createCheckoutSession).mock.calls[0][0].partialPaymentId).toBe("pp-1");
+    });
+
+    it("refuses to start a checkout when credit already covers the invoice", async () => {
+      ctx.db.invoice.findUnique.mockResolvedValue(
+        makeInvoice({ retainerApplied: new Decimal("500.00") }),
+      );
+      await expect(
+        caller.createStripeCheckout({ token: "test-portal-token" }),
+      ).rejects.toThrow("Invoice already fully paid");
+      expect(createCheckoutSession).not.toHaveBeenCalled();
+    });
+
+    it("takes the early-pay discount off the outstanding balance", async () => {
+      ctx.db.invoice.findUnique.mockResolvedValue(
+        makeInvoice({
+          date: new Date(),
+          creditApplied: new Decimal("100.00"),
+          earlyPayDiscountPercent: new Decimal("10"),
+          earlyPayDiscountDays: 10,
+          earlyPayDiscountRedeemedAt: null,
+          partialPayments: [],
+        }),
+      );
+      await caller.createStripeCheckout({ token: "test-portal-token" });
+      // 400 owed, 10% off = 40 discount.
+      expect(amountCharged()).toBe(360);
+      expect(vi.mocked(createCheckoutSession).mock.calls[0][0].extraMetadata).toEqual({
+        earlyPayDiscountAmount: "40.00",
+      });
+    });
+
+    it("ignores client-supplied amounts: the input schema has no amount field", async () => {
+      ctx.db.invoice.findUnique.mockResolvedValue(makeInvoice());
+      await caller.createStripeCheckout({
+        token: "test-portal-token",
+        amount: 1,
+      });
+      expect(amountCharged()).toBe(500);
     });
   });
 });

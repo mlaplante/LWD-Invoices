@@ -1,4 +1,5 @@
 import type { Prisma } from "@/generated/prisma";
+import { invoiceOutstanding } from "./invoice-outstanding";
 
 /**
  * What a webhook's `data` holds for each object type.
@@ -23,6 +24,8 @@ export const WEBHOOK_INVOICE_SELECT = {
   taxTotal: true,
   total: true,
   creditApplied: true,
+  retainerApplied: true,
+  creditNotesReceived: { select: { amount: true } },
   projectId: true,
   organizationId: true,
   createdAt: true,
@@ -69,7 +72,9 @@ function iso(value: Date | null | undefined): string | null {
 
 export function serializeInvoiceForWebhook(inv: WebhookInvoiceRow) {
   const paid = inv.payments.reduce((sum, p) => sum + p.amount.toNumber(), 0);
-  const balance = Math.max(0, inv.total.toNumber() - paid - inv.creditApplied.toNumber());
+  // Same balance the pay paths charge: credit notes and retainer drawdowns
+  // count, and the "credit" payment twin of creditApplied isn't counted twice.
+  const balance = invoiceOutstanding(inv);
   const latest = inv.payments[0];
   return {
     id: inv.id,
