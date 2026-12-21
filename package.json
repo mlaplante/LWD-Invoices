@@ -41,6 +41,7 @@
       "@opentelemetry/auto-instrumentations-node": "^0.83.1"
     },
     "prisma": {
+      "mysql2": "^3.26.1",
       "@prisma/config": {
         "effect": "^3.22.5"
       }
