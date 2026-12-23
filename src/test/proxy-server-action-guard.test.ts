@@ -40,4 +40,14 @@ describe("proxy Server Action guard", () => {
     expect(res.status).toBe(200);
     expect(res.headers.get("x-middleware-next")).toBe("1");
   });
+
+  it("serves security.txt without a sign-in redirect", async () => {
+    const req = new NextRequest("https://app.example.com/.well-known/security.txt");
+
+    const res = await proxy(req);
+
+    expect(res.status).toBe(200);
+    expect(res.headers.get("x-middleware-next")).toBe("1");
+    expect(getUser).not.toHaveBeenCalled();
+  });
 });

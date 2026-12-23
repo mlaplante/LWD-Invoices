@@ -34,6 +34,8 @@ const PUBLIC_PATHS = [
   "/invite",
   "/unsubscribe",
   "/api/email-preferences",
+  // RFC 9116 security contact. Must be readable without an account.
+  "/.well-known/security.txt",
 ];
 
 function isPublicPath(pathname: string) {
