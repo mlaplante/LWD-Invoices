@@ -107,6 +107,23 @@ describe("Inbound email webhook — sender verification", () => {
     );
   });
 
+  it.each([
+    ["stray < inside the angle brackets", "Client <x <client@acme.com>"],
+    ["client address in the display name", '"client@acme.com" <mallory@evil.com>'],
+    ["client address in an earlier bracket pair", "<client@acme.com> <mallory@evil.com>"],
+  ])("does not match a malformed or misleading From: %s", async (_label, from) => {
+    const res = await POST(makeReq(from, "<msg-malformed>") as any);
+    expect((await res.json()).threaded).toBe(false);
+    expect(db.ticket.create).not.toHaveBeenCalled();
+  });
+
+  it("parses a hostile From header in linear time", async () => {
+    const started = performance.now();
+    const res = await POST(makeReq("<=".repeat(200_000), "<msg-redos>") as any);
+    expect((await res.json()).threaded).toBe(false);
+    expect(performance.now() - started).toBeLessThan(2_000);
+  });
+
   it("threads a bare-address match from the real client", async () => {
     const res = await POST(makeReq("client@acme.com", "<msg2>") as any);
     expect(res.status).toBe(200);
