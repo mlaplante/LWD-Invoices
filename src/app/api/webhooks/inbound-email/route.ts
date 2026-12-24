@@ -20,9 +20,15 @@ import {
 function normalizeSenderEmail(raw: string | null | undefined): string | null {
   if (!raw) return null;
   const trimmed = raw.trim();
-  const angleMatch = trimmed.match(/<([^>]+)>\s*$/);
-  const bare = (angleMatch ? angleMatch[1] : trimmed).trim().toLowerCase();
-  return bare || null;
+  // Plain string scanning, not a regex: this value is attacker-controlled, and
+  // /<([^>]+)>$/ backtracks quadratically on a long run of "<".
+  let address = trimmed;
+  if (trimmed.endsWith(">")) {
+    const beforeClose = trimmed.slice(0, -1);
+    const open = beforeClose.indexOf("<", beforeClose.lastIndexOf(">") + 1);
+    if (open !== -1 && open < beforeClose.length - 1) address = beforeClose.slice(open + 1);
+  }
+  return address.trim().toLowerCase() || null;
 }
 
 /**
