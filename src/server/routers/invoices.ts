@@ -5,7 +5,7 @@ import { Prisma, PrismaClient, InvoiceStatus, InvoiceType, LineType } from "@/ge
 import { getOrgTaxMap } from "@/server/lib/tax-helpers";
 import { resolveInvoiceTax } from "../services/invoice-tax-resolver";
 import { resolvePartialPaymentAmount } from "../services/partial-payments";
-import { idInput, paginationInput } from "../lib/schemas";
+import { idInput, paginationInput, partialForUpdate } from "../lib/schemas";
 import { generateInvoiceNumber } from "../services/invoice-numbering";
 import { logAudit, logAuditMany } from "../services/audit";
 import {
@@ -586,7 +586,7 @@ export const invoicesRouter = router({
     }),
 
   update: requireRole("OWNER", "ADMIN")
-    .input(z.object({ id: z.string() }).merge(invoiceWriteWithScheduleSchema.partial()))
+    .input(z.object({ id: z.string() }).merge(partialForUpdate(invoiceWriteWithScheduleSchema)))
     .mutation(async ({ ctx, input }) => {
       const org = await loadTaxOrg(ctx.db, ctx.orgId);
 

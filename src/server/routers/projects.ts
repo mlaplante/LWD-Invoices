@@ -2,7 +2,7 @@ import { z } from "zod";
 import { TRPCError } from "@trpc/server";
 import { router, protectedProcedure, requireRole } from "../trpc";
 import { Prisma, ProjectStatus } from "@/generated/prisma";
-import { idInput, paginationInput } from "../lib/schemas";
+import { idInput, paginationInput, partialForUpdate } from "../lib/schemas";
 import { generateProjectCloseCheckIn } from "../services/check-in-generator";
 import { logAudit } from "../services/audit";
 import {
@@ -131,7 +131,7 @@ export const projectsRouter = router({
     }),
 
   update: requireRole("OWNER", "ADMIN")
-    .input(z.object({ id: z.string() }).merge(projectWriteSchema.partial()))
+    .input(z.object({ id: z.string() }).merge(partialForUpdate(projectWriteSchema)))
     .mutation(async ({ ctx, input }) => {
       const { id, ...data } = input;
       const existing = await ctx.db.project.findUnique({
