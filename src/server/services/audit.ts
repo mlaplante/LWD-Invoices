@@ -1,6 +1,12 @@
 import { db } from "../db";
 import { AuditAction, Prisma } from "@/generated/prisma";
 
+/** Who made a change: a signed-in user, or a label such as "API key: Handoff". */
+export interface ChangeActor {
+  userId?: string;
+  userLabel?: string;
+}
+
 interface AuditInput {
   action: AuditAction;
   entityType: string;

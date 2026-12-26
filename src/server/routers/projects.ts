@@ -3,9 +3,14 @@ import { TRPCError } from "@trpc/server";
 import { router, protectedProcedure, requireRole } from "../trpc";
 import { Prisma, ProjectStatus } from "@/generated/prisma";
 import { idInput, paginationInput } from "../lib/schemas";
-import { assertInOrg } from "../lib/get-for-org";
 import { generateProjectCloseCheckIn } from "../services/check-in-generator";
 import { logAudit } from "../services/audit";
+import {
+  announceProjectChange,
+  assertProjectRefs,
+  insertProject,
+  updateProjectRow,
+} from "../services/project-write";
 import { calculateProjectHealthScore, calculateProjectHealthScores } from "../services/project-health-score";
 import { buildProjectHealthInput, buildProjectHealthInputs } from "../services/project-health-data";
 
@@ -22,36 +27,6 @@ const projectWriteSchema = z.object({
   isViewable: z.boolean().default(false),
   isTimesheetViewable: z.boolean().default(false),
 });
-
-const fullProjectInclude = {
-  client: { select: { id: true, name: true } },
-  currency: { select: { id: true, symbol: true, symbolPosition: true, code: true } },
-  milestones: { orderBy: { sortOrder: "asc" as const } },
-  tasks: {
-    include: {
-      taskStatus: true,
-      milestone: true,
-      timer: true,
-      children: {
-        include: {
-          taskStatus: true,
-          milestone: true,
-          timer: true,
-        },
-        orderBy: { sortOrder: "asc" as const },
-      },
-    },
-    where: { parentId: null },
-    orderBy: { sortOrder: "asc" as const },
-  },
-  _count: {
-    select: {
-      tasks: true,
-      timeEntries: true,
-      expenses: true,
-    },
-  },
-};
 
 export const projectsRouter = router({
   list: protectedProcedure
@@ -139,60 +114,18 @@ export const projectsRouter = router({
     .input(projectWriteSchema.extend({ templateId: z.string().optional() }))
     .mutation(async ({ ctx, input }) => {
       const { templateId, ...projectData } = input;
-      // Caller-supplied foreign keys must belong to the caller's org.
-      await assertInOrg(ctx.db.client, input.clientId, ctx.orgId, { entityName: "Client" });
-      await assertInOrg(ctx.db.currency, input.currencyId, ctx.orgId, { entityName: "Currency" });
+      await assertProjectRefs(ctx.db, ctx.orgId, input);
 
-      const project = await ctx.db.$transaction(async (tx) => {
-        const created = await tx.project.create({
-          data: { ...projectData, organizationId: ctx.orgId },
-          include: fullProjectInclude,
-        });
+      const project = await ctx.db.$transaction((tx) =>
+        insertProject(tx, ctx.orgId, projectData, templateId),
+      );
 
-        if (templateId) {
-          const template = await tx.projectTemplate.findUnique({
-            where: { id: templateId, organizationId: ctx.orgId },
-            include: { tasks: { orderBy: { sortOrder: "asc" } } },
-          });
-
-          if (template) {
-            const sortOrderToId = new Map<number, string>();
-
-            for (const templateTask of template.tasks) {
-              const parentId =
-                templateTask.parentSortOrder !== null && templateTask.parentSortOrder !== undefined
-                  ? (sortOrderToId.get(templateTask.parentSortOrder) ?? null)
-                  : null;
-
-              const task = await tx.projectTask.create({
-                data: {
-                  name: templateTask.name,
-                  notes: templateTask.notes,
-                  sortOrder: templateTask.sortOrder,
-                  projectedHours: templateTask.projectedHours,
-                  rate: templateTask.rate,
-                  parentId,
-                  projectId: created.id,
-                  organizationId: ctx.orgId,
-                },
-              });
-
-              sortOrderToId.set(templateTask.sortOrder, task.id);
-            }
-          }
-        }
-
-        return created;
-      });
-
-      await logAudit({
+      await announceProjectChange({
         action: "CREATED",
-        entityType: "Project",
-        entityId: project.id,
-        entityLabel: project.name,
-        userId: ctx.userId ?? undefined,
+        project,
         organizationId: ctx.orgId,
-      }).catch(() => {});
+        actor: { userId: ctx.userId },
+      });
 
       return project;
     }),
@@ -205,25 +138,15 @@ export const projectsRouter = router({
         where: { id, organizationId: ctx.orgId },
       });
       if (!existing) throw new TRPCError({ code: "NOT_FOUND" });
-      if (data.clientId) {
-        await assertInOrg(ctx.db.client, data.clientId, ctx.orgId, { entityName: "Client" });
-      }
-      if (data.currencyId) {
-        await assertInOrg(ctx.db.currency, data.currencyId, ctx.orgId, { entityName: "Currency" });
-      }
-      const updated = await ctx.db.project.update({
-        where: { id, organizationId: ctx.orgId },
-        data,
-      });
+      await assertProjectRefs(ctx.db, ctx.orgId, data);
+      const updated = await updateProjectRow(ctx.db, ctx.orgId, id, data);
       await maybeQueueProjectClose(ctx.db, ctx.orgId, existing, updated);
-      await logAudit({
+      await announceProjectChange({
         action: "UPDATED",
-        entityType: "Project",
-        entityId: updated.id,
-        entityLabel: updated.name,
-        userId: ctx.userId ?? undefined,
+        project: updated,
         organizationId: ctx.orgId,
-      }).catch(() => {});
+        actor: { userId: ctx.userId },
+      });
       return updated;
     }),
 

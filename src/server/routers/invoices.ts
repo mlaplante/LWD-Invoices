@@ -3,13 +3,20 @@ import { TRPCError } from "@trpc/server";
 import { router, protectedProcedure, requireRole } from "../trpc";
 import { Prisma, PrismaClient, InvoiceStatus, InvoiceType, LineType } from "@/generated/prisma";
 import { getOrgTaxMap } from "@/server/lib/tax-helpers";
-import { resolveInvoiceTax, type ResolverLineInput } from "../services/invoice-tax-resolver";
-import { assertInOrg } from "../lib/get-for-org";
+import { resolveInvoiceTax } from "../services/invoice-tax-resolver";
 import { resolvePartialPaymentAmount } from "../services/partial-payments";
 import { idInput, paginationInput } from "../lib/schemas";
 import { generateInvoiceNumber } from "../services/invoice-numbering";
 import { logAudit, logAuditMany } from "../services/audit";
-import { emitWebhookEvent } from "../services/outbound-webhooks";
+import {
+  announceInvoiceChange,
+  insertDraftInvoice,
+  loadTaxOrg,
+  prepareInvoiceChange,
+  prepareNewInvoice,
+  toResolverLine,
+  updateInvoiceRow,
+} from "../services/invoice-write";
 import { notifyOrgAdminsMany } from "../services/notifications";
 import { getAppUrl } from "@/lib/app-url";
 import { sendPaymentReceiptEmail } from "../services/payment-receipt-email";
@@ -99,19 +106,6 @@ const invoiceWriteWithScheduleSchema = invoiceWriteSchema.extend({
 });
 
 // ─── Helpers ───────────────────────────────────────────────────────────────────
-
-function toResolverLine(line: z.infer<typeof lineSchema>): ResolverLineInput {
-  return {
-    reference: String(line.sort),
-    qty: line.qty,
-    rate: line.rate,
-    period: line.period,
-    lineType: line.lineType,
-    discount: line.discount,
-    discountIsPercentage: line.discountIsPercentage,
-    taxIds: line.taxIds,
-  };
-}
 
 async function updateEstimateStatus(
   ctx: { db: PrismaClient; orgId: string },
@@ -434,117 +428,10 @@ export const invoicesRouter = router({
   create: requireRole("OWNER", "ADMIN")
     .input(invoiceWriteWithScheduleSchema)
     .mutation(async ({ ctx, input }) => {
-      const org = await ctx.db.organization.findFirst({
-        where: { id: ctx.orgId },
-        select: {
-          id: true,
-          stripeTaxEnabled: true,
-          addressLine1: true,
-          addressLine2: true,
-          city: true,
-          state: true,
-          postalCode: true,
-          country: true,
-          earlyPayDiscountEnabled: true,
-          earlyPayDiscountPercent: true,
-          earlyPayDiscountDays: true,
-        },
-      });
-      if (!org) throw new TRPCError({ code: "NOT_FOUND" });
-
-      // Snapshot the org's early-pay offer onto payable invoice types so a
-      // later settings change never rewrites terms already sent to a client.
-      const earlyPaySnapshot =
-        org.earlyPayDiscountEnabled &&
-        org.earlyPayDiscountPercent.toNumber() > 0 &&
-        (input.type === InvoiceType.SIMPLE || input.type === InvoiceType.DETAILED)
-          ? {
-              earlyPayDiscountPercent: org.earlyPayDiscountPercent,
-              earlyPayDiscountDays: org.earlyPayDiscountDays,
-            }
-          : {};
-
-      // The new invoice carries organizationId: ctx.orgId, but that does not
-      // verify the referenced client is in this tenant. Check it before any
-      // client-scoped read/write (tax resolution, credit-balance application).
-      await assertInOrg(ctx.db.client, input.clientId, ctx.orgId, { entityName: "Client" });
-      if (input.projectId) {
-        await assertInOrg(ctx.db.project, input.projectId, ctx.orgId, { entityName: "Project" });
-      }
-      if (input.reminderSequenceId) {
-        await assertInOrg(ctx.db.reminderSequence, input.reminderSequenceId, ctx.orgId, { entityName: "Reminder sequence" });
-      }
-
-      const taxMap = await getOrgTaxMap(ctx.db as unknown as PrismaClient, ctx.orgId);
-
-      // Resolve tax outside the transaction: Stripe Tax path makes an external
-      // API call we don't want to hold a DB tx open across.
-      const resolved = await resolveInvoiceTax({
-        db: ctx.db as unknown as PrismaClient,
-        org,
-        clientId: input.clientId,
-        currencyId: input.currencyId,
-        lines: input.lines.map(toResolverLine),
-        discountType: input.discountType ?? null,
-        discountAmount: input.discountAmount ?? 0,
-        taxMap,
-      });
+      const prepared = await prepareNewInvoice(ctx.db, ctx.orgId, input);
 
       const invoice = await ctx.db.$transaction(async (tx) => {
-        const txClient = tx as unknown as PrismaClient;
-        const number = await generateInvoiceNumber(txClient, ctx.orgId);
-
-        const created = await tx.invoice.create({
-          data: {
-            number,
-            type: input.type,
-            status: InvoiceStatus.DRAFT,
-            date: input.date,
-            dueDate: input.dueDate,
-            currencyId: input.currencyId,
-            exchangeRate: input.exchangeRate,
-            simpleAmount: input.simpleAmount,
-            notes: input.notes,
-            clientId: input.clientId,
-            projectId: input.projectId ?? null,
-            organizationId: ctx.orgId,
-            portalToken: generatePortalToken(),
-            reminderDaysOverride: input.reminderDaysOverride ?? [],
-            ...earlyPaySnapshot,
-            discountType: input.discountType ?? null,
-            discountAmount: input.discountAmount ?? 0,
-            discountDescription: input.discountDescription ?? null,
-            subtotal: resolved.invoice.subtotal,
-            discountTotal: resolved.invoice.discountTotal,
-            taxTotal: resolved.invoice.taxTotal,
-            total: resolved.invoice.total,
-            stripeTaxCalculationId: resolved.invoice.stripeTaxCalculationId,
-            lines: {
-              create: input.lines.map((line, i) => {
-                const r = resolved.lines[i];
-                return {
-                  sort: line.sort,
-                  lineType: line.lineType,
-                  name: line.name,
-                  description: line.description,
-                  qty: line.qty,
-                  rate: line.rate,
-                  period: line.period,
-                  discount: line.discount,
-                  discountIsPercentage: line.discountIsPercentage,
-                  sourceTable: line.sourceTable,
-                  sourceId: line.sourceId,
-                  subtotal: r.subtotal,
-                  taxTotal: r.taxTotal,
-                  total: r.total,
-                  taxes: { create: r.legacyTaxBreakdown },
-                  stripeTaxBreakdown: { create: r.stripeTaxBreakdown },
-                };
-              }),
-            },
-          },
-          include: detailInvoiceInclude,
-        });
+        const created = await insertDraftInvoice(tx, ctx.orgId, input, prepared);
 
         if (input.partialPayments && input.partialPayments.length > 0) {
           await tx.partialPayment.createMany({
@@ -599,20 +486,11 @@ export const invoicesRouter = router({
         return created;
       });
 
-      await logAudit({
+      await announceInvoiceChange(ctx.db, {
         action: "CREATED",
-        entityType: "Invoice",
-        entityId: invoice.id,
-        entityLabel: invoice.number,
-        organizationId: org.id,
-        userId: ctx.userId,
-      }).catch(() => {}); // non-critical, don't fail the mutation
-
-      await emitWebhookEvent(ctx.db, {
-        organizationId: org.id,
-        event: "invoice.created",
-        objectId: invoice.id,
-        userId: ctx.userId,
+        invoice,
+        organizationId: ctx.orgId,
+        actor: { userId: ctx.userId },
       });
 
       return invoice;
@@ -710,20 +588,7 @@ export const invoicesRouter = router({
   update: requireRole("OWNER", "ADMIN")
     .input(z.object({ id: z.string() }).merge(invoiceWriteWithScheduleSchema.partial()))
     .mutation(async ({ ctx, input }) => {
-      const org = await ctx.db.organization.findFirst({
-        where: { id: ctx.orgId },
-        select: {
-          id: true,
-          stripeTaxEnabled: true,
-          addressLine1: true,
-          addressLine2: true,
-          city: true,
-          state: true,
-          postalCode: true,
-          country: true,
-        },
-      });
-      if (!org) throw new TRPCError({ code: "NOT_FOUND" });
+      const org = await loadTaxOrg(ctx.db, ctx.orgId);
 
       const existing = await ctx.db.invoice.findUnique({
         where: { id: input.id, organizationId: ctx.orgId },
@@ -752,99 +617,12 @@ export const invoicesRouter = router({
         });
       }
 
-      // Re-pointing an invoice at a client from another tenant would leak that
-      // client into tax resolution and the persisted row; verify ownership.
-      if (input.clientId !== undefined) {
-        await assertInOrg(ctx.db.client, input.clientId, ctx.orgId, { entityName: "Client" });
-      }
-      // Same for the other caller-supplied foreign keys create() validates.
-      if (input.projectId) {
-        await assertInOrg(ctx.db.project, input.projectId, ctx.orgId, { entityName: "Project" });
-      }
-      if (input.reminderSequenceId) {
-        await assertInOrg(ctx.db.reminderSequence, input.reminderSequenceId, ctx.orgId, { entityName: "Reminder sequence" });
-      }
-
-      const taxMap = await getOrgTaxMap(ctx.db as unknown as PrismaClient, ctx.orgId);
-      const { id, lines, partialPayments, discountType, discountAmount, discountDescription, ...rest } = input;
-
-      // Resolve tax outside the transaction (Stripe Tax may make an external call).
-      let resolved: Awaited<ReturnType<typeof resolveInvoiceTax>> | null = null;
-      if (lines !== undefined) {
-        const targetCurrencyId = input.currencyId
-          ?? (await ctx.db.invoice.findUniqueOrThrow({
-            where: { id, organizationId: ctx.orgId },
-            select: { currencyId: true },
-          })).currencyId;
-        resolved = await resolveInvoiceTax({
-          db: ctx.db as unknown as PrismaClient,
-          org,
-          clientId: input.clientId
-            ?? (await ctx.db.invoice.findUniqueOrThrow({
-              where: { id, organizationId: ctx.orgId },
-              select: { clientId: true },
-            })).clientId,
-          currencyId: targetCurrencyId,
-          lines: lines.map(toResolverLine),
-          discountType: discountType ?? null,
-          discountAmount: discountAmount ?? 0,
-          taxMap,
-        });
-      }
+      const { id, lines, partialPayments, discountType, discountAmount, discountDescription, ...fields } = input;
+      const change = { lines, discountType, discountAmount, discountDescription, fields };
+      const resolved = await prepareInvoiceChange(ctx.db, org, id, change);
 
       const invoice = await ctx.db.$transaction(async (tx) => {
-        let updated;
-
-        if (lines !== undefined && resolved) {
-          await tx.invoiceLine.deleteMany({
-            where: { invoiceId: id, invoice: { organizationId: ctx.orgId } },
-          });
-
-          updated = await tx.invoice.update({
-            where: { id, organizationId: ctx.orgId },
-            data: {
-              ...rest,
-              discountType: discountType ?? null,
-              discountAmount: discountAmount ?? 0,
-              discountDescription: discountDescription ?? null,
-              subtotal: resolved.invoice.subtotal,
-              discountTotal: resolved.invoice.discountTotal,
-              taxTotal: resolved.invoice.taxTotal,
-              total: resolved.invoice.total,
-              stripeTaxCalculationId: resolved.invoice.stripeTaxCalculationId,
-              lines: {
-                create: lines.map((line, i) => {
-                  const r = resolved!.lines[i];
-                  return {
-                    sort: line.sort,
-                    lineType: line.lineType,
-                    name: line.name,
-                    description: line.description,
-                    qty: line.qty,
-                    rate: line.rate,
-                    period: line.period,
-                    discount: line.discount,
-                    discountIsPercentage: line.discountIsPercentage,
-                    sourceTable: line.sourceTable,
-                    sourceId: line.sourceId,
-                    subtotal: r.subtotal,
-                    taxTotal: r.taxTotal,
-                    total: r.total,
-                    taxes: { create: r.legacyTaxBreakdown },
-                    stripeTaxBreakdown: { create: r.stripeTaxBreakdown },
-                  };
-                }),
-              },
-            },
-            include: detailInvoiceInclude,
-          });
-        } else {
-          updated = await tx.invoice.update({
-            where: { id, organizationId: ctx.orgId },
-            data: rest,
-            include: detailInvoiceInclude,
-          });
-        }
+        const updated = await updateInvoiceRow(tx, ctx.orgId, id, change, resolved);
 
         if (partialPayments !== undefined) {
           await tx.partialPayment.deleteMany({
@@ -864,14 +642,12 @@ export const invoicesRouter = router({
         return updated;
       });
 
-      await logAudit({
+      await announceInvoiceChange(ctx.db, {
         action: "UPDATED",
-        entityType: "Invoice",
-        entityId: invoice.id,
-        entityLabel: invoice.number,
-        organizationId: org.id,
-        userId: ctx.userId,
-      }).catch(() => {}); // non-critical, don't fail the mutation
+        invoice,
+        organizationId: ctx.orgId,
+        actor: { userId: ctx.userId },
+      });
 
       return invoice;
     }),
