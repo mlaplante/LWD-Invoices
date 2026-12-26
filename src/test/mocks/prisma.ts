@@ -404,6 +404,13 @@ export function createMockPrismaClient() {
     update: vi.fn(),
     delete: vi.fn(),
   };
+  mockClient.apiKey = {
+    count: vi.fn().mockResolvedValue(0),
+    findMany: vi.fn().mockResolvedValue([]),
+    findFirst: vi.fn(),
+    create: vi.fn(),
+    update: vi.fn(),
+  };
   mockClient.outboundWebhookDelivery = {
     create: vi.fn(),
     findFirst: vi.fn(),
