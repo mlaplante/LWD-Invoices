@@ -63,3 +63,34 @@ export async function announceClientChange(
     userId: actor.userId,
   });
 }
+
+/**
+ * Ids of the org's clients with this email address, archived ones included,
+ * oldest first. Raw SQL because Prisma's case-insensitive match is ILIKE,
+ * where the `_` in an address matches any character.
+ */
+export async function findClientIdsByEmail(
+  db: Db,
+  organizationId: string,
+  email: string,
+): Promise<string[]> {
+  const rows = await db.$queryRaw<{ id: string }[]>`
+    SELECT id FROM "Client"
+    WHERE "organizationId" = ${organizationId} AND lower(btrim(email)) = lower(${email.trim()})
+    ORDER BY "createdAt", id
+    LIMIT 100`;
+  return rows.map((r) => r.id);
+}
+
+/**
+ * Makes other transactions that add a client with this address wait for this
+ * one, so two at the same moment can't both find the address free.
+ */
+export async function lockClientEmail(
+  tx: Prisma.TransactionClient,
+  organizationId: string,
+  email: string,
+): Promise<void> {
+  const name = `client-email:${organizationId}:${email.trim().toLowerCase()}`;
+  await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${name}, 0))`;
+}
