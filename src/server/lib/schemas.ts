@@ -41,3 +41,23 @@ export const addressSchema = z.object({
   postalCode: z.string().max(20).nullable().optional(),
   country: z.string().max(100).nullable().optional(),
 });
+
+type WithoutDefaults<S extends z.ZodRawShape> = {
+  [K in keyof S]: z.ZodOptional<S[K] extends z.ZodDefault<infer Inner> ? Inner : S[K]>;
+};
+
+/**
+ * `.partial()` for update inputs. Plain `.partial()` keeps each field's
+ * `.default()`, and zod 4 fills those in for keys the caller left out, so an
+ * update that sends one field would overwrite the others with their defaults
+ * (an invoice's lines became `[]`). Here a missing key stays missing.
+ */
+export function partialForUpdate<S extends z.ZodRawShape>(schema: z.ZodObject<S>) {
+  const shape = Object.fromEntries(
+    Object.entries(schema.shape).map(([key, field]) => [
+      key,
+      z.optional(field instanceof z.ZodDefault ? field.unwrap() : field),
+    ]),
+  );
+  return z.object(shape as WithoutDefaults<S>);
+}

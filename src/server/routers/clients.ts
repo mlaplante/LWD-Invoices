@@ -6,6 +6,7 @@ import bcrypt from "bcryptjs";
 import { router, protectedProcedure, requireRole } from "../trpc";
 import { logAudit } from "../services/audit";
 import { emitWebhookEvent } from "../services/outbound-webhooks";
+import { announceClientChange, insertClient, updateClientRow } from "../services/client-write";
 import { mergeClients, savedMethodsCanMove } from "../services/client-merge";
 import { WEBHOOK_CLIENT_SELECT, serializeClientForWebhook } from "../services/webhook-payloads";
 import { getForOrg } from "../lib/get-for-org";
@@ -233,29 +234,12 @@ export const clientsRouter = router({
       const { portalPassphrase, ...rest } = input;
       const passHash = await hashPassphraseIfProvided({ portalPassphrase });
       if (rest.tags) rest.tags = normalizeTags(rest.tags);
-      const result = await ctx.db.client.create({
-        data: {
-          ...rest,
-          ...passHash,
-          organizationId: ctx.orgId,
-          // Override schema's @default(cuid()) with crypto-strong randomness.
-          portalToken: generatePortalToken(),
-          emailPreferencesToken: generatePortalToken(),
-        },
-      });
-      await logAudit({
+      const result = await insertClient(ctx.db, ctx.orgId, { ...rest, ...passHash });
+      await announceClientChange(ctx.db, {
         action: "CREATED",
-        entityType: "Client",
-        entityId: result.id,
-        entityLabel: result.name,
-        userId: ctx.userId,
+        client: result,
         organizationId: ctx.orgId,
-      });
-      await emitWebhookEvent(ctx.db, {
-        organizationId: ctx.orgId,
-        event: "client.created",
-        objectId: result.id,
-        userId: ctx.userId,
+        actor: { userId: ctx.userId },
       });
       return result;
     }),
@@ -274,26 +258,15 @@ export const clientsRouter = router({
       // route (api/portal/reset-passphrase). `passHash` is a non-empty object
       // only when the passphrase actually changed.
       const passphraseChanged = "portalPassphraseHash" in passHash;
-      const result = await ctx.db.client.update({
-        where: { id, organizationId: ctx.orgId },
-        data: { ...rest, ...passHash },
-      });
+      const result = await updateClientRow(ctx.db, ctx.orgId, id, { ...rest, ...passHash });
       if (passphraseChanged) {
         await ctx.db.clientPortalSession.deleteMany({ where: { clientId: result.id } });
       }
-      await logAudit({
+      await announceClientChange(ctx.db, {
         action: "UPDATED",
-        entityType: "Client",
-        entityId: result.id,
-        entityLabel: result.name,
-        userId: ctx.userId,
+        client: result,
         organizationId: ctx.orgId,
-      });
-      await emitWebhookEvent(ctx.db, {
-        organizationId: ctx.orgId,
-        event: "client.updated",
-        objectId: result.id,
-        userId: ctx.userId,
+        actor: { userId: ctx.userId },
       });
       return result;
     }),

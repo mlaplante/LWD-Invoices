@@ -42,6 +42,7 @@ import { hoursRetainersRouter } from "./hoursRetainers";
 import { retainersRouter } from "./retainers";
 import { scheduledReportsRouter } from "./scheduledReports";
 import { webhooksRouter } from "./webhooks";
+import { apiKeysRouter } from "./apiKeys";
 import { reminderSequencesRouter } from "./reminderSequences";
 import { dashboardRouter } from "./dashboard";
 import { searchRouter } from "./search";
@@ -118,6 +119,7 @@ export const appRouter = router({
   retainers: retainersRouter,
   scheduledReports: scheduledReportsRouter,
   webhooks: webhooksRouter,
+  apiKeys: apiKeysRouter,
   reminderSequences: reminderSequencesRouter,
   exports: exportsRouter,
   fx: fxRouter,

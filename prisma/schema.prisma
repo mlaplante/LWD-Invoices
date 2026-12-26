@@ -427,6 +427,8 @@ model Organization {
   clientEmailPreferences ClientEmailPreference[]
   forecastSnapshots ForecastSnapshot[]
   outboundWebhooks  OutboundWebhook[]
+  apiKeys           ApiKey[]
+  externalRefs      ExternalRef[]
 }
 
 // Weekly capture of the cash-flow forecast so it can be graded against what
@@ -582,6 +584,7 @@ model Client {
   disputes              Dispute[]
   emailPreferences      ClientEmailPreference[]
   multiInvoicePayments MultiInvoicePayment[]
+  externalRefs          ExternalRef[]
 
   @@index([organizationId, isArchived])
 }
@@ -809,6 +812,7 @@ model Invoice {
   milestone               Milestone?
   disputes                Dispute[]
   refunds                 Refund[]
+  externalRefs            ExternalRef[]
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -1123,6 +1127,7 @@ model Project {
   invoices            Invoice[]
   discussions         Discussion[]
   checkIns            ClientCheckIn[]
+  externalRefs        ExternalRef[]
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
@@ -2500,6 +2505,93 @@ model OutboundWebhookDelivery {
 
   @@index([webhookId, createdAt(sort: Desc)])
   @@index([organizationId, createdAt])
+}
+
+// ─── Service keys for the write API (/api/v1) ───────────────────────────────
+// A service key lets another app of the organization read and write clients,
+// projects and draft invoices. Only the SHA-256 of the key is stored; the key
+// itself is shown once, when it's created. See docs/api.md.
+//
+// These three tables have row level security on, with no policies: Prisma
+// connects as their owner and isn't affected, while Supabase's data API roles
+// (anon, authenticated) see nothing.
+
+model ApiKey {
+  id          String    @id @default(cuid())
+  // Names the calling app in the activity log: "API key: Handoff".
+  name        String
+  // First characters of the key, so the owner can tell keys apart.
+  prefix      String
+  hash        String    @unique
+  // From src/lib/api-scopes.ts, e.g. "clients:read".
+  scopes      String[]
+  // Supabase user id (ctx.userId) of the owner who created the key.
+  createdById String
+  expiresAt   DateTime
+  lastUsedAt  DateTime?
+  revokedAt   DateTime?
+
+  organizationId String
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  idempotencyKeys ApiIdempotencyKey[]
+
+  createdAt DateTime @default(now())
+
+  @@index([organizationId])
+}
+
+// The answer to a POST, saved in the same transaction as the record it made,
+// so a retry gets that answer instead of a second record. Kept 30 days.
+model ApiIdempotencyKey {
+  id         String @id @default(cuid())
+  apiKeyId   String
+  apiKey     ApiKey @relation(fields: [apiKeyId], references: [id], onDelete: Cascade)
+  key        String
+  path       String
+  bodyHash   String
+  // Null only inside the transaction that is making the record.
+  statusCode Int?
+  answer     Json?
+
+  expiresAt DateTime
+  createdAt DateTime @default(now())
+
+  @@unique([apiKeyId, key])
+}
+
+enum ExternalRefType {
+  CLIENT
+  PROJECT
+  INVOICE
+}
+
+// Another app's own id for a client, project or invoice. Unique for good, so
+// a request repeated after its idempotency key has expired still can't make a
+// second record. A merged client can have several. A CHECK constraint in the
+// migration makes sure exactly the column that `type` names is set.
+model ExternalRef {
+  id         String          @id @default(cuid())
+  source     String
+  type       ExternalRefType
+  externalId String
+
+  clientId  String?
+  client    Client?  @relation(fields: [clientId], references: [id], onDelete: Cascade)
+  projectId String?
+  project   Project? @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  invoiceId String?
+  invoice   Invoice? @relation(fields: [invoiceId], references: [id], onDelete: Cascade)
+
+  organizationId String
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  createdAt DateTime @default(now())
+
+  @@unique([organizationId, source, type, externalId])
+  @@index([clientId])
+  @@index([projectId])
+  @@index([invoiceId])
 }
 
 // ─── Multi-invoice portal payments ──────────────────────────────────────────

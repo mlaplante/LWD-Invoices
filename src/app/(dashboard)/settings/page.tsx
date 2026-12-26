@@ -6,7 +6,7 @@ import { BrandingForm } from "@/components/settings/BrandingForm";
 import { PortalBrandingForm } from "@/components/settings/PortalBrandingForm";
 import { CurrencyManager } from "@/components/settings/CurrencyManager";
 import { TaxManager } from "@/components/settings/TaxManager";
-import { CreditCard, FileText, FolderKanban, ScrollText, Wallet, Mail, ShieldAlert, Palette, ChevronRight, CalendarClock, Bell, Shield, User, HeartHandshake, Newspaper, Workflow, Landmark, Webhook } from "lucide-react";
+import { CreditCard, FileText, FolderKanban, ScrollText, Wallet, Mail, ShieldAlert, Palette, ChevronRight, CalendarClock, Bell, Shield, User, HeartHandshake, Newspaper, Workflow, Landmark, Webhook, KeyRound } from "lucide-react";
 
 // ── Sub-page nav cards ─────────────────────────────────────────────────────────
 
@@ -128,6 +128,13 @@ const subPages = [
     label: "Webhooks",
     description: "Send signed events to Zapier, Make, n8n or your own app.",
     icon: <Webhook className="w-4 h-4" />,
+    color: "bg-accent text-accent-foreground",
+  },
+  {
+    href: "/settings/api-keys",
+    label: "API Keys",
+    description: "Let another app add clients, projects and draft invoices.",
+    icon: <KeyRound className="w-4 h-4" />,
     color: "bg-accent text-accent-foreground",
   },
 ];

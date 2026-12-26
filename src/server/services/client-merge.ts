@@ -12,7 +12,8 @@ import { normalizeTags } from "./client-csv";
  * What moves: invoices and estimates (and with them recurring templates,
  * payments, credit notes), projects, hours retainers, tickets, check-ins,
  * disputes, inbound emails, the dollar retainer and its history, saved
- * payment methods where Stripe allows it, and email opt-outs.
+ * payment methods where Stripe allows it, email opt-outs, and other apps' ids
+ * for the client (ExternalRef).
  *
  * What the kept client keeps: its own name, portal link, passphrase, Stripe
  * customer and credit-hold settings. Contact details it lacks are filled from
@@ -260,6 +261,10 @@ export async function mergeClients(
       await tx.clientEmailPreference.update({ where: { id: pref.id }, data: to });
     }
   }
+
+  // Other apps' ids for the duplicate now point at the kept client, so both
+  // references keep working.
+  await tx.externalRef.updateMany({ where: scope, data: to });
 
   // Portal comments record their author by id (no foreign key).
   await tx.comment.updateMany({

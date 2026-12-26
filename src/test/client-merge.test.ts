@@ -159,6 +159,7 @@ function makeTx() {
     savedPaymentMethod: { updateMany: count(1), deleteMany: count(1), count: vi.fn().mockResolvedValue(0) },
     $queryRaw: vi.fn().mockResolvedValue([]),
     comment: { updateMany: count(0) },
+    externalRef: { updateMany: count(0) },
     retainer: { findFirst: vi.fn().mockResolvedValue(null), update: vi.fn(), delete: vi.fn() },
     retainerTransaction: { updateMany: count(0) },
     clientEmailPreference: { findMany: vi.fn().mockResolvedValue([]), update: vi.fn(), delete: vi.fn() },
@@ -214,6 +215,17 @@ describe("mergeClients", () => {
     );
     expect(tx.client.delete).toHaveBeenCalledWith({ where: { id: "dup", organizationId: "org_a" } });
     expect(res.moved).toMatchObject({ invoices: 3, projects: 1, inboundEmails: 2, savedPaymentMethods: 1 });
+  });
+
+  it("moves the duplicate's external references before deleting it", async () => {
+    await mergeClients(tx as never, { organizationId: "org_a", keepClientId: "keep", mergeClientId: "dup" });
+    expect(tx.externalRef.updateMany).toHaveBeenCalledWith({
+      where: { clientId: "dup", organizationId: "org_a" },
+      data: { clientId: "keep" },
+    });
+    expect(tx.externalRef.updateMany.mock.invocationCallOrder[0]).toBeLessThan(
+      tx.client.delete.mock.invocationCallOrder[0],
+    );
   });
 
   it("locks both client rows before changing anything", async () => {
