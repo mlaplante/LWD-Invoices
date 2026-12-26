@@ -16,7 +16,7 @@ Owners and admins set them up in **Settings → Webhooks**.
 
 | Event              | When                                                                                   |
 | ------------------ | -------------------------------------------------------------------------------------- |
-| `invoice.created`  | A new invoice or estimate is saved from the invoice editor.                            |
+| `invoice.created`  | A new invoice or estimate is saved from the invoice editor or the [API](api.md).       |
 | `invoice.sent`     | An invoice is emailed to the client (by hand, bulk send or a scheduled send).          |
 | `invoice.viewed`   | The client opens the invoice in the portal.                                            |
 | `payment.received` | A payment is recorded: by hand, through Stripe, autopay, installments or reconciliation. |
@@ -60,7 +60,7 @@ And a body like this:
 }
 ```
 
-`user_id` is the team member who made the change, or `null` for changes made by the app itself (a Stripe payment, a portal view). `data` is the record as it stands when the event is sent out; for `client.deleted` it's the client as it was just before it was deleted.
+`user_id` is the team member who made the change, or `null` for changes made by the app itself (a Stripe payment, a portal view) or through an [API key](api.md). `data` is the record as it stands when the event is sent out; for `client.deleted` it's the client as it was just before it was deleted.
 
 `data` is an allowlist. It never includes portal links or tokens, portal passphrases, Stripe ids, e-signature data, internal notes, tax ids or credit settings.
 

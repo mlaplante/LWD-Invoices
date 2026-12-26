@@ -109,6 +109,7 @@ Full documentation is available at **[mintlify.com/mlaplante/LWD-Invoices](https
 - **Audit Log** — Organization-scoped activity log for all mutations
 - **REST API v1** — Bearer-token authenticated API for external integrations (clients, invoices, projects)
 - **Outbound Webhooks** — Signed (HMAC-SHA256 with timestamp) JSON events to Zapier, Make, n8n or your own app when invoices are created, sent, viewed or paid and when clients change; SSRF-guarded URLs, automatic retries, a delivery log with redeliver, and test events. See [docs/webhooks.md](docs/webhooks.md)
+- **API Keys** — The owner creates scoped, expiring keys that let another app find and add clients, projects and draft invoices; retries never make a second record, and a key can never send an invoice or take a payment. See [docs/api.md](docs/api.md)
 - **File Attachments** — File uploads via Supabase Storage for invoices, expenses, and proposals
 - **Notifications** — In-app and email notifications for invoice sends, payments, and overdue reminders
 - **Onboarding** — Guided setup flow for new organizations
