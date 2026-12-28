@@ -17,3 +17,14 @@ reject:
   # rewrite, currently npm `latest` — breaks the whole lint toolchain.
   # Drop this entry once typescript-eslint widens that range.
   - typescript
+
+  # Held on 7.x. Prisma 8 drops `prisma generate`, which postinstall, the
+  # Netlify build and ci.yml all rely on, so `npm install` fails outright (the
+  # 2026-12-28 run). Its CLI reached npm `latest` (8.0.1) while @prisma/client
+  # and @prisma/adapter-pg are still 7.10.1. All three are held together so
+  # their versions never drift apart. 7.x updates still arrive through
+  # Dependabot, which ignores only the major.
+  # Drop these entries as part of a planned Prisma 8 migration.
+  - prisma
+  - "@prisma/client"
+  - "@prisma/adapter-pg"

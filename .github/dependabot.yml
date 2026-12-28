@@ -17,6 +17,12 @@ updates:
       # eslint-plugin-react crash). Remove once eslint-config-next supports it.
       - dependency-name: "eslint"
         update-types: ["version-update:semver-major"]
+      # Prisma 8 drops `prisma generate`, which install and deploy rely on.
+      # Held in .ncurc.yml too; see the note there.
+      - dependency-name: "prisma"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "@prisma/*"
+        update-types: ["version-update:semver-major"]
 
   - package-ecosystem: "github-actions"
     directory: "/"
