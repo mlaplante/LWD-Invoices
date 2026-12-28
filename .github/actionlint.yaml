@@ -1,0 +1,7 @@
+# Read by the actionlint job in ci.yml.
+paths:
+  .github/workflows/repostatus.yml:
+    ignore:
+      # A real GitHub permission (it lets the job read Dependabot alerts) that
+      # actionlint 1.7.12 doesn't know yet. Drop this once actionlint does.
+      - 'unknown permission scope "vulnerability-alerts"'
