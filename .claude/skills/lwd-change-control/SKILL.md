@@ -75,8 +75,9 @@ Do NOT use this skill to look up a specific command's flags in depth (e.g. exact
    gitleaks.yml` re-runs the same class of scan in CI on every push/PR with full
    history (`fetch-depth: 0`) as a second, un-bypassable line of defense.
 7. Other always-on workflows: `codeql.yml` (static security analysis, weekly +
-   every push/PR to `main`), `dependabot-auto-merge.yml`, `weekly-dependency-
-   update.yml`, `supabase-heartbeat.yml`.
+   every push/PR to `main`), `weekly-dependency-update.yml`,
+   `supabase-heartbeat.yml`. Dependabot patch/minor PRs merge themselves from
+   the `auto-merge` job in `ci.yml`, once its other jobs have passed.
 8. Deploy is **Netlify**, not CI. `netlify.toml`'s build command is
    `prisma generate && prisma migrate deploy && next build` — this is a
    completely separate execution from the CI `build` job and from `package.json`'s
