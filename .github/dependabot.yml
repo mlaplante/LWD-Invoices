@@ -17,6 +17,10 @@ updates:
       # eslint-plugin-react crash). Remove once eslint-config-next supports it.
       - dependency-name: "eslint"
         update-types: ["version-update:semver-major"]
+      # typescript-eslint and eslint-config-next need TypeScript below 6.1, so 7
+      # breaks lint. Held in .ncurc.yml too; remove both once they accept 7.
+      - dependency-name: "typescript"
+        update-types: ["version-update:semver-major"]
       # Prisma 8 drops `prisma generate`, which install and deploy rely on.
       # Held in .ncurc.yml too; see the note there.
       - dependency-name: "prisma"
