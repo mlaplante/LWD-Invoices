@@ -15,7 +15,9 @@ jobs:
     timeout-minutes: 5
     steps:
       - name: Install pg client
-        run: npm install --no-audit --no-fund pg
+        # No checkout here, so .npmrc doesn't apply: --before sets the same
+        # 7-day wait on new releases, and works on any npm version.
+        run: npm install --no-audit --no-fund --before="$(date -u -d '7 days ago' +%Y-%m-%dT%H:%M:%SZ)" pg
       - name: Ping database
         run: |
           node -e "

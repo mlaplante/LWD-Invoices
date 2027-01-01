@@ -25,7 +25,8 @@ jobs:
           cache: npm
 
       # --peer holds back a version another package's peer range rejects.
-      # --cooldown 3 skips releases younger than 3 days, so a multi-package
+      # min-release-age in .npmrc makes ncu and npm skip releases younger than
+      # 7 days (a shorter --cooldown here would clash with it), so a multi-package
       # release that is still landing can't be half-picked-up: the 2026-11-02
       # run took @trpc/server 11.23.0 before @trpc/client 11.23.0 existed,
       # whose exact peer pin then failed `npm install` with ERESOLVE. It also
@@ -33,7 +34,7 @@ jobs:
       # Held majors are rejected in .ncurc.yml.
       - name: Update all packages to latest
         run: |
-          npx npm-check-updates -u --peer --cooldown 3
+          npx npm-check-updates -u --peer
           npm install
 
       - name: Create pull request
